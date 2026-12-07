@@ -10,6 +10,16 @@ if not paths: raise SystemExit('Xcode 26 or newer is required')
 print(Path(max(paths,key=lambda p:tuple(map(int,re.findall(r'\d+',p))))) / 'Contents/Developer')
 PY
 )"
+if [[ "${CI:-}" == "true" ]]; then
+    {
+        echo 'import Foundation'
+        echo 'import Combine'
+        echo 'import Security'
+        sed -n '/^let host = /,/^extension View {/p' Sources/Campus.swift | sed '$d'
+    } > build/SessionCore.swift
+    xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library build/SessionCore.swift Tests/SessionChecks.swift -o build/session-checks
+    build/session-checks
+fi
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-ios16.0 -sdk "$sdk" -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @executable_path/Frameworks Sources/Campus.swift -o "$app/Edocrates"
 python3 - <<'PY'
@@ -17,7 +27,7 @@ import plistlib
 from pathlib import Path
 from subprocess import check_output
 target=Path('build/Payload/Edocrates.app')
-info=dict(CFBundleIdentifier='jp.xelaods.edocrates', CFBundleName='Edocrates', CFBundleDisplayName='エドクラテス', CFBundleExecutable='Edocrates',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',CFBundleShortVersionString='3.0.0',CFBundleVersion='4',MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UIDeviceFamily=[1],CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes':False},UIRequiredDeviceCapabilities=['arm64'],UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'])
+info=dict(CFBundleIdentifier='jp.xelaods.edocrates', CFBundleName='Edocrates', CFBundleDisplayName='エドクラテス', CFBundleExecutable='Edocrates',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',CFBundleShortVersionString='3.0.1',CFBundleVersion='5',MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UIDeviceFamily=[1],CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes':False},UIRequiredDeviceCapabilities=['arm64'],UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'])
 # Use the university's published compact logo. Resolve its current revision first.
 import re, urllib.request, urllib.parse, html
 from subprocess import run
