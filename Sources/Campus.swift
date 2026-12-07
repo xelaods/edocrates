@@ -167,7 +167,7 @@ struct Feed:View {
                 items=result.map{row($0,$0.str("fullname"),$0.str("shortname"),"books.vertical")}
             case .course(let id):
                 let result=try await account.call("core_course_get_contents",["courseid":id]) as? [Object] ?? []
-                items=result.flatMap{section in section.items("modules").map{row($0,$0.str("name"),section.str("name"),$0.str("modname")=="assign" ? "tray.and.arrow.up":"doc.text")}}
+                items=result.flatMap{section in section.items("modules").map{row($0.merging(["courseid":id]){old,_ in old},$0.str("name"),section.str("name"),$0.str("modname")=="assign" ? "tray.and.arrow.up":"doc.text")}}
             case .calendar,.tasks:
                 let isTask:Bool;if case .tasks=page{isTask=true}else{isTask=false}
                 let result=try await account.call(isTask ? "core_calendar_get_action_events_by_timesort":"core_calendar_get_calendar_upcoming_view",isTask ? ["limitnum":"100"]:[:]) as? Object ?? [:]
@@ -236,8 +236,28 @@ struct Activity:View {
         let o=item.data
         info=readable([o.str("description"),o.str("fullmessage"),o.str("text")].first{ !$0.isEmpty } ?? item.subtitle)
         files=o.items("contents").filter{!$0.str("fileurl").isEmpty && $0.str("type") != "url"}
+        if module=="page", !o.str("courseid").isEmpty {
+            do {
+                let response=try await account.call("mod_page_get_pages_by_courses", ["courseids[0]":o.str("courseid")]) as? Object
+                if let page=response?.items("pages").first(where:{$0.str("coursemodule")==o.str("id")}) {
+                    info=readable(page.str("content"));files=page.items("contentfiles").filter{!$0.str("fileurl").isEmpty}
+                }
+            } catch {self.error=error.localizedDescription}
+            return
+        }
+        if module=="quiz" {
+            let quiz=o.str("instance").isEmpty ? o.str("instanceid") : o.str("instance")
+            if !quiz.isEmpty {
+                do { let result=try await account.call("mod_quiz_get_user_attempts",["quizid":quiz,"userid":account.person.str("userid"),"status":"all"]) as? Object
+                    let attempts=result?.items("attempts") ?? []
+                    info+="\n\n受験履歴　"+String(attempts.count)+"件"
+                } catch {self.error=error.localizedDescription}
+            }
+            info+="\n設問への回答はこのバージョンでは利用できません。"
+            return
+        }
         guard module=="assign" else{return}
-        let id=o.str("instance").isEmpty ? o.str("instanceid"):o.str("instance")
+        let id=o.str("instance").isEmpty ? (o.str("instanceid").isEmpty ? o.str("instance_id"):o.str("instanceid")):o.str("instance")
         guard !id.isEmpty else{return}
         assignID=id
         do{let result=try await account.call("mod_assign_get_submission_status",["assignid":id]) as? Object ?? [:]
@@ -246,8 +266,17 @@ struct Activity:View {
             if !state.isEmpty {info+="\n\n提出状況　"+state}
             let last=result.object("lastattempt")
             let plugins=sub.items("plugins")
+            var fileEnabled=plugins.contains{$0.str("type")=="file"}
+            let courseID=o.str("courseid").isEmpty ? o.object("course").str("id") : o.str("courseid")
+            if !courseID.isEmpty,let metadata=try? await account.call("mod_assign_get_assignments",["courseids[0]":courseID]) as? Object,
+               let assignment=metadata.items("courses").flatMap({$0.items("assignments")}).first(where:{$0.str("id")==id}) {
+                let intro=readable(assignment.str("intro"))
+                if !intro.isEmpty && !info.contains(intro) {info=intro+"\n\n"+info}
+                files+=assignment.items("introattachments")
+                fileEnabled=fileEnabled || assignment.items("configs").contains{$0.str("subtype")=="assignsubmission" && $0.str("plugin")=="file" && $0.str("name")=="enabled" && $0.str("value")=="1"}
+            }
             for plugin in plugins{for area in plugin.items("fileareas"){files+=area.items("files")}}
-            canAttach = (last["canedit"] as? Bool == true) && plugins.contains{$0.str("type")=="file"} && plugins.flatMap{$0.items("fileareas")}.flatMap{$0.items("files")}.isEmpty
+            canAttach = (last["canedit"] as? Bool == true) && fileEnabled && plugins.flatMap{$0.items("fileareas")}.flatMap{$0.items("files")}.isEmpty
             canFinalize = last["cansubmit"] as? Bool == true && sub.str("status")=="draft"
         }catch{self.error=error.localizedDescription}
     }
