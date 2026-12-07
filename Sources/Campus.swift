@@ -19,6 +19,11 @@ func readable(_ html: String) -> String {
         .replacingOccurrences(of:"&nbsp;",with:" ").replacingOccurrences(of:"&lt;",with:"<").replacingOccurrences(of:"&gt;",with:">").replacingOccurrences(of:"&quot;",with:"\"").replacingOccurrences(of:"&#39;",with:"'").replacingOccurrences(of:"&amp;",with:"&").trimmingCharacters(in:.whitespacesAndNewlines)
 }
 struct Problem: LocalizedError { let message:String; var errorDescription:String? { message } }
+struct ServiceFailure: LocalizedError {
+    let code: String
+    let message: String
+    var errorDescription: String? { message }
+}
 final class CampusTransport: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession,task: URLSessionTask,willPerformHTTPRedirection response: HTTPURLResponse,newRequest request: URLRequest,completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
@@ -28,7 +33,9 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     @Published var problem = ""
     @Published var signedIn = false
     private let key:Object = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"jp.xelaods.edocrates.session",kSecAttrAccount as String:"current"]
-    let network = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)
+    let network: URLSession
+    private var sessionID = UUID()
+    init(network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network }
     private var token = ""
     func restore() async {
         defer { restoring = false }
@@ -46,12 +53,12 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     func login(_ user:String,_ password:String) async throws {
         let response = try await post("login/token.php",["username":user.trimmingCharacters(in:.whitespacesAndNewlines),"password":password,"service":"moodle_mobile_app"]) as? Object
         guard let value=response?["token"] as? String,!value.isEmpty else {throw Problem(message:"大学からログイン情報が返りませんでした。")}
-        token=value
+        sessionID=UUID(); token=value
         try await identify()
         var record=key; record[kSecValueData as String]=Data(value.utf8); record[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         SecItemDelete(key as CFDictionary); SecItemAdd(record as CFDictionary,nil)
     }
-    func logout(){SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
+    func logout(){sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
     func post(_ path:String,_ values:[String:String]) async throws -> Any {
         guard let url=URL(string:"https://"+host+"/"+path) else {throw URLError(.badURL)}
         var request=URLRequest(url:url); request.httpMethod="POST"; request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
@@ -61,14 +68,47 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         guard let http=response as? HTTPURLResponse,200..<300 ~= http.statusCode else {throw Problem(message:"大学サーバーに接続できませんでした。")}
         guard let json=try? JSONSerialization.jsonObject(with:data,options:.fragmentsAllowed) else {throw Problem(message:"大学サーバーからアプリ用の応答を取得できませんでした。")}
         if let o=json as? Object, o["exception"] != nil || o["error"] != nil {
-            if o.str("errorcode")=="invalidtoken" {logout()}
-            throw Problem(message:readable(o.str("message").isEmpty ? o.str("error") : o.str("message")))
+            throw ServiceFailure(code:o.str("errorcode"),message:readable(o.str("message").isEmpty ? o.str("error") : o.str("message")))
         }
         return json
     }
     func call(_ fn:String,_ args:[String:String]=[:]) async throws -> Any {
         guard !token.isEmpty else {throw Problem(message:"再ログインしてください。")}
-        return try await post("webservice/rest/server.php",args.merging(["wsfunction":fn,"wstoken":token,"moodlewsrestformat":"json"]){_,v in v})
+        let session = sessionID
+        let parameters = args.merging(["wsfunction":fn,"wstoken":token,"moodlewsrestformat":"json"]){_,v in v}
+        let endpoint = "webservice/rest/server.php"
+        do {
+            let value = try await post(endpoint, parameters)
+            guard sessionID == session else { throw CancellationError() }
+            return value
+        } catch let failure as ServiceFailure where failure.code == "invalidtoken" {
+            guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
+            if fn != "core_webservice_get_site_info" {
+                do {
+                    let info = try await post(endpoint, ["wsfunction":"core_webservice_get_site_info","wstoken":token,"moodlewsrestformat":"json"]) as? Object
+                    guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
+                    guard info?.str("userid") == person.str("userid"), !person.str("userid").isEmpty else { throw Problem(message:"大学側でアカウントを確認できませんでした。再読み込みしてください。") }
+                    if fn.contains("_get_") || fn == "core_course_search_courses" {
+                        return try await retryRead(endpoint, parameters, session)
+                    }
+                    throw Problem(message:"大学側でこの操作を確認できませんでした。内容を再読み込みしてください。")
+                } catch let check as ServiceFailure where check.code == "invalidtoken" {
+                    guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
+                }
+            }
+            logout()
+            problem = "大学側でログインの有効期限が切れました。もう一度ログインしてください。"
+            throw Problem(message:problem)
+        }
+    }
+    private func retryRead(_ endpoint:String,_ parameters:[String:String],_ session:UUID) async throws -> Any {
+        do {
+            let value = try await post(endpoint, parameters)
+            guard sessionID == session else { throw CancellationError() }
+            return value
+        } catch let issue as ServiceFailure where issue.code == "invalidtoken" {
+            throw Problem(message:"ログインは有効ですが、この項目を取得できませんでした。もう一度読み込んでください。")
+        }
     }
     func upload(_ source:URL) async throws -> String {
         let access=source.startAccessingSecurityScopedResource()
