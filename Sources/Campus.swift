@@ -34,6 +34,9 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     @Published var signedIn = false
     private let key:Object = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"jp.xelaods.edocrates.session",kSecAttrAccount as String:"current"]
     let network: URLSession
+    @Published var reconnectNeeded = false
+    private var credential: (user:String,password:String)?
+    private var renewal: Task<String,Error>?
     private var sessionID = UUID()
     init(network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network }
     private var token = ""
@@ -50,15 +53,20 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         guard !info.str("userid").isEmpty else {throw Problem(message:"アカウント情報を取得できませんでした。")}
         person = info; signedIn = true; problem = ""
     }
-    func login(_ user:String,_ password:String) async throws {
+    func login(_ user:String,_ password:String, keepForSession:Bool = true) async throws {
         let response = try await post("login/token.php",["username":user.trimmingCharacters(in:.whitespacesAndNewlines),"password":password,"service":"moodle_mobile_app"]) as? Object
         guard let value=response?["token"] as? String,!value.isEmpty else {throw Problem(message:"大学からログイン情報が返りませんでした。")}
-        sessionID=UUID(); token=value
+        renewal?.cancel(); renewal=nil; credential=nil; sessionID=UUID(); token=value
         try await identify()
+        credential = keepForSession ? (user,password) : nil
+        reconnectNeeded=false
+        saveToken(value)
+    }
+    private func saveToken(_ value:String) {
         var record=key; record[kSecValueData as String]=Data(value.utf8); record[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         SecItemDelete(key as CFDictionary); SecItemAdd(record as CFDictionary,nil)
     }
-    func logout(){sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
+    func logout(){renewal?.cancel(); renewal=nil; credential=nil; reconnectNeeded=false; sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
     func post(_ path:String,_ values:[String:String]) async throws -> Any {
         guard let url=URL(string:"https://"+host+"/"+path) else {throw URLError(.badURL)}
         var request=URLRequest(url:url); request.httpMethod="POST"; request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
@@ -96,9 +104,39 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
                     guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
                 }
             }
-            logout()
-            problem = "大学側でログインの有効期限が切れました。もう一度ログインしてください。"
-            throw Problem(message:problem)
+            guard signedIn, fn != "core_webservice_get_site_info" else { throw failure }
+            let refreshed = try await renew(for:session, failed:parameters["wstoken"] ?? "")
+            guard session == sessionID, !Task.isCancelled else { throw CancellationError() }
+            guard fn.contains("_get_") || fn == "core_course_search_courses" else {
+                throw Problem(message:"大学に再接続しました。提出状況を確認してください。")
+            }
+            var updated = parameters
+            updated["wstoken"] = refreshed
+            return try await retryRead(endpoint, updated, session)
+        }
+    }
+    private func renew(for session:UUID, failed:String) async throws -> String {
+        guard sessionID == session else { throw CancellationError() }
+        if token != failed { return token }
+        if let renewal { return try await renewal.value }
+        guard let credential else {
+            reconnectNeeded = true
+            throw Problem(message:"接続を更新するには「大学に再接続」を選んでください。")
+        }
+        let task = Task { @MainActor () throws -> String in
+            let response = try await post("login/token.php", ["username":credential.user.trimmingCharacters(in:.whitespacesAndNewlines),"password":credential.password,"service":"moodle_mobile_app"]) as? Object
+            guard let fresh=response?["token"] as? String, !fresh.isEmpty else { throw Problem(message:"大学から新しい接続情報が返りませんでした。") }
+            try Task.checkCancellation()
+            guard sessionID == session else { throw CancellationError() }
+            token=fresh; saveToken(fresh); reconnectNeeded=false
+            return fresh
+        }
+        renewal=task
+        defer { if sessionID == session {renewal=nil} }
+        do {return try await task.value}
+        catch let error as ServiceFailure {
+            if sessionID == session { self.credential=nil; reconnectNeeded=true }
+            throw error
         }
     }
     private func retryRead(_ endpoint:String,_ parameters:[String:String],_ session:UUID) async throws -> Any {
@@ -107,7 +145,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
             guard sessionID == session else { throw CancellationError() }
             return value
         } catch let issue as ServiceFailure where issue.code == "invalidtoken" {
-            throw Problem(message:"ログインは有効ですが、この項目を取得できませんでした。もう一度読み込んでください。")
+            throw Problem(message:"大学がこの項目の認証を受け付けませんでした。時間をおいて再読み込みしてください。")
         }
     }
     func upload(_ source:URL) async throws -> String {
@@ -155,11 +193,12 @@ struct CanvasBackground: View {
 }
 struct Login:View {
     @EnvironmentObject var account:Account
+    @State private var keepForSession=true
     @State private var name=""
     @State private var password=""
     @State private var busy=false
     func submit(){guard !busy && !name.isEmpty && !password.isEmpty else{return};busy=true;account.problem=""
-        Task {defer{busy=false};do{try await account.login(name,password);password=""}catch{account.problem=error.localizedDescription}}}
+        Task {defer{busy=false};do{try await account.login(name,password,keepForSession:keepForSession);password=""}catch{account.problem=error.localizedDescription}}}
     var body:some View {ZStack{CanvasBackground();ScrollView{
         VStack(alignment:.leading,spacing:22){
             HStack(spacing:8){Circle().fill(orange).frame(width:10,height:10);Text("EDOCRATES").font(.caption.bold()).tracking(2)}
@@ -170,6 +209,7 @@ struct Login:View {
                 Divider().padding(.vertical,14)
                 SecureField("パスワード",text:$password).textContentType(.password).onSubmit(submit)
             }.padding(22).lens()
+            Toggle("アプリ終了まで自動再認証",isOn:$keepForSession).font(.subheadline)
             Button(action:submit){HStack{Text("ログイン").bold();Spacer();if busy{ProgressView()}else{Image(systemName:"arrow.right")}}.padding(17).foregroundStyle(ink).background(orange,in:Capsule())}.disabled(busy || name.isEmpty || password.isEmpty)
             if !account.problem.isEmpty{Text(account.problem).font(.callout).accessibilityLabel("ログインエラー "+account.problem)}
         }.padding(26).padding(.top,65).frame(maxWidth:520)
@@ -371,5 +411,7 @@ struct Profile:View {
             NavigationStack{Feed(page:.calendar,title:"予定")}.tabItem{Label("予定",systemImage:"calendar")}
             NavigationStack{Profile()}.tabItem{Label("自分",systemImage:"person.crop.circle")}
         }}else{Login()}
-    }.environmentObject(account).tint(orange)}}
+    }.safeAreaInset(edge:.top){if account.signedIn && account.reconnectNeeded {
+        Button("大学に再接続"){account.logout()}.buttonStyle(.borderedProminent).padding(4)
+    }}.environmentObject(account).tint(orange)}}
 }
