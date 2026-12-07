@@ -1,359 +1,291 @@
 import SwiftUI
-import UIKit
-import WebKit
-import SafariServices
+import QuickLook
+import Security
+import UniformTypeIdentifiers
 
-@main
-struct EdocratesApp: SwiftUI.App {
-    var body: some Scene {
-        WindowGroup { StudentApp() }
+let orange = Color(red: 249/255, green: 128/255, blue: 18/255)
+let ocean = Color(red: 25/255, green: 72/255, blue: 102/255)
+let ink = Color(white: 40/255)
+let host = "edocrates.edogawa-u.ac.jp"
+typealias Object = [String: Any]
+extension Dictionary where Key == String, Value == Any {
+    func str(_ key: String) -> String { self[key] as? String ?? (self[key] as? NSNumber)?.stringValue ?? "" }
+    func items(_ key: String) -> [Object] { self[key] as? [Object] ?? [] }
+    func object(_ key: String) -> Object { self[key] as? Object ?? [:] }
+}
+func readable(_ html: String) -> String {
+    html.replacingOccurrences(of: "(?i)<(?:br\\s*/?|/p|/div|/li)>", with: "\n", options:.regularExpression)
+        .replacingOccurrences(of:"<[^>]+>",with:"",options:.regularExpression)
+        .replacingOccurrences(of:"&nbsp;",with:" ").replacingOccurrences(of:"&lt;",with:"<").replacingOccurrences(of:"&gt;",with:">").replacingOccurrences(of:"&quot;",with:"\"").replacingOccurrences(of:"&#39;",with:"'").replacingOccurrences(of:"&amp;",with:"&").trimmingCharacters(in:.whitespacesAndNewlines)
+}
+struct Problem: LocalizedError { let message:String; var errorDescription:String? { message } }
+final class CampusTransport: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,task: URLSessionTask,willPerformHTTPRedirection response: HTTPURLResponse,newRequest request: URLRequest,completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
+@MainActor final class Account: ObservableObject {
+    @Published var person:Object = [:]
+    @Published var restoring = true
+    @Published var problem = ""
+    @Published var signedIn = false
+    private let key:Object = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"jp.xelaods.edocrates.session",kSecAttrAccount as String:"current"]
+    let network = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)
+    private var token = ""
+    func restore() async {
+        defer { restoring = false }
+        var query = key; query[kSecReturnData as String] = true
+        var result:CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary,&result) == errSecSuccess, let data = result as? Data, let saved = String(data:data,encoding:.utf8) else {return}
+        token = saved
+        do { try await identify() } catch { problem = error.localizedDescription }
+    }
+    func identify() async throws {
+        let info = try await call("core_webservice_get_site_info") as? Object ?? [:]
+        guard !info.str("userid").isEmpty else {throw Problem(message:"アカウント情報を取得できませんでした。")}
+        person = info; signedIn = true; problem = ""
+    }
+    func login(_ user:String,_ password:String) async throws {
+        let response = try await post("login/token.php",["username":user.trimmingCharacters(in:.whitespacesAndNewlines),"password":password,"service":"moodle_mobile_app"]) as? Object
+        guard let value=response?["token"] as? String,!value.isEmpty else {throw Problem(message:"大学からログイン情報が返りませんでした。")}
+        token=value
+        try await identify()
+        var record=key; record[kSecValueData as String]=Data(value.utf8); record[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        SecItemDelete(key as CFDictionary); SecItemAdd(record as CFDictionary,nil)
+    }
+    func logout(){SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
+    func post(_ path:String,_ values:[String:String]) async throws -> Any {
+        guard let url=URL(string:"https://"+host+"/"+path) else {throw URLError(.badURL)}
+        var request=URLRequest(url:url); request.httpMethod="POST"; request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
+        let allowed=CharacterSet(charactersIn:"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        request.httpBody=Data(values.map{ ($0.key.addingPercentEncoding(withAllowedCharacters:allowed) ?? "")+"="+($0.value.addingPercentEncoding(withAllowedCharacters:allowed) ?? "") }.joined(separator:"&").utf8)
+        let (data,response)=try await network.data(for:request)
+        guard let http=response as? HTTPURLResponse,200..<300 ~= http.statusCode else {throw Problem(message:"大学サーバーに接続できませんでした。")}
+        guard let json=try? JSONSerialization.jsonObject(with:data,options:.fragmentsAllowed) else {throw Problem(message:"大学サーバーからアプリ用の応答を取得できませんでした。")}
+        if let o=json as? Object, o["exception"] != nil || o["error"] != nil {
+            if o.str("errorcode")=="invalidtoken" {logout()}
+            throw Problem(message:readable(o.str("message").isEmpty ? o.str("error") : o.str("message")))
+        }
+        return json
+    }
+    func call(_ fn:String,_ args:[String:String]=[:]) async throws -> Any {
+        guard !token.isEmpty else {throw Problem(message:"再ログインしてください。")}
+        return try await post("webservice/rest/server.php",args.merging(["wsfunction":fn,"wstoken":token,"moodlewsrestformat":"json"]){_,v in v})
+    }
+    func upload(_ source:URL) async throws -> String {
+        let access=source.startAccessingSecurityScopedResource()
+        defer{if access{source.stopAccessingSecurityScopedResource()}}
+        guard let endpoint=URL(string:"https://"+host+"/webservice/upload.php") else{throw URLError(.badURL)}
+        let boundary=UUID().uuidString
+        var body=Data()
+        func append(_ value:String){body.append(contentsOf:value.utf8)}
+        append("--\(boundary)\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n\(token)\r\n")
+        let name=source.lastPathComponent.components(separatedBy:CharacterSet(charactersIn:"\"\r\n")).joined(separator:"_")
+        append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file_1\"; filename=\"\(name)\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        body.append(try Data(contentsOf:source));append("\r\n--\(boundary)--\r\n")
+        var req=URLRequest(url:endpoint);req.httpMethod="POST";req.setValue("multipart/form-data; boundary="+boundary,forHTTPHeaderField:"Content-Type")
+        let (data,res)=try await network.upload(for:req,from:body)
+        guard let h=res as? HTTPURLResponse,200..<300 ~= h.statusCode,let arr=try JSONSerialization.jsonObject(with:data) as? [Object],let id=arr.first?.str("itemid"),!id.isEmpty else{throw Problem(message:"ファイルを大学サーバーに保存できませんでした。")}
+        return id
+    }
+    func file(_ f:Object) async throws -> URL {
+        guard var c=URLComponents(string:f.str("fileurl")),c.scheme=="https",c.host==host,c.user==nil,c.password==nil,c.port==nil,c.path.contains("/pluginfile.php/") else {throw Problem(message:"大学のファイル配信に対応していない資料です。")}
+        if c.path.hasPrefix("/pluginfile.php/"){c.path="/webservice"+c.path}
+        c.queryItems=(c.queryItems ?? [])+[URLQueryItem(name:"token",value:token)]
+        guard let url=c.url else {throw URLError(.badURL)}
+        let (temp,response)=try await network.download(from:url)
+        guard let http=response as? HTTPURLResponse,200..<300 ~= http.statusCode, !["text/html","application/json"].contains(http.mimeType ?? "") else {throw Problem(message:"ファイルをダウンロードできませんでした。")}
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        let name=(f.str("filename") as NSString).lastPathComponent
+        let dest=dir.appendingPathComponent(["",".","..","/"].contains(name) ? "教材" : name)
+        try FileManager.default.moveItem(at:temp,to:dest);return dest
     }
 }
-
-final class Campus: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-    let base = URL(string: "https://edocrates.edogawa-u.ac.jp")!
-    var initialURL: URL?
-    let web = WKWebView()
-    let progress = UIProgressView(progressViewStyle: .bar)
-    var observation: NSKeyValueObservation?
-    var downloads: [ObjectIdentifier: URL] = [:]
-    lazy var back = button("chevron.backward", "戻る", #selector(goBack))
-    lazy var forward = button("chevron.forward", "進む", #selector(goForward))
-
-    func button(_ icon: String, _ label: String, _ action: Selector) -> UIBarButtonItem {
-        let item = UIBarButtonItem(image: UIImage(systemName: icon), style: .plain, target: self, action: action)
-        item.accessibilityLabel = label
-        return item
-    }
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        navigationItem.title = "エドクラテス"
-        navigationItem.rightBarButtonItem = button("arrow.clockwise", "再読み込み", #selector(refresh))
-        let menu = UIMenu(children: [
-            UIAction(title: "ダッシュボード", image: UIImage(systemName: "rectangle.grid.2x2")) { [weak self] _ in self?.open("my/") },
-            UIAction(title: "カレンダー", image: UIImage(systemName: "calendar")) { [weak self] _ in self?.open("calendar/view.php") },
-            UIAction(title: "サイトホーム", image: UIImage(systemName: "house")) { [weak self] _ in self?.open("") }
-        ])
-        let pages = UIBarButtonItem(title: "ページ", image: UIImage(systemName: "square.grid.2x2"), primaryAction: nil, menu: menu)
-        pages.accessibilityLabel = "ページを選択"
-        func space() -> UIBarButtonItem { UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil) }
-        toolbarItems = [back, space(), forward, space(), pages]
-        navigationController?.setToolbarHidden(false, animated: false)
-        web.navigationDelegate = self
-        web.uiDelegate = self
-        web.allowsBackForwardNavigationGestures = true
-        for element in [web as UIView, progress as UIView] {
-            element.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(element)
-        }
-        let safe = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([web.topAnchor.constraint(equalTo: safe.topAnchor), web.bottomAnchor.constraint(equalTo: safe.bottomAnchor), web.leadingAnchor.constraint(equalTo: safe.leadingAnchor), web.trailingAnchor.constraint(equalTo: safe.trailingAnchor), progress.topAnchor.constraint(equalTo: web.topAnchor), progress.leadingAnchor.constraint(equalTo: web.leadingAnchor), progress.trailingAnchor.constraint(equalTo: web.trailingAnchor)])
-        observation = web.observe(\.estimatedProgress, options: [.new]) { [weak self] page, _ in
-            self?.progress.progress = Float(page.estimatedProgress)
-            self?.progress.isHidden = page.estimatedProgress >= 1
-            self?.syncHistory()
-        }
-        syncHistory()
-        web.load(URLRequest(url: initialURL ?? base.appendingPathComponent("my/")))
-    }
-    func syncHistory() { back.isEnabled = web.canGoBack; forward.isEnabled = web.canGoForward }
-    func open(_ path: String) { web.load(URLRequest(url: base.appendingPathComponent(path))) }
-    @objc func goBack() { web.goBack() }
-    @objc func goForward() { web.goForward() }
-    @objc func refresh() { if web.url == nil { open("my/") } else { web.reload() } }
-    func webView(_ page: WKWebView, didFinish navigation: WKNavigation!) { syncHistory() }
-    func webViewWebContentProcessDidTerminate(_ page: WKWebView) { refresh() }
-    func webView(_ page: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if action.shouldPerformDownload { decisionHandler(.download); return }
-        if action.targetFrame == nil, let url = action.request.url {
-            decisionHandler(.cancel)
-            if ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != base.host {
-                present(SFSafariViewController(url: url), animated: true)
-            } else { page.load(action.request) }
-            return
-        }
-        decisionHandler(.allow)
-    }
-    func webView(_ page: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
-        decisionHandler(!response.canShowMIMEType || disposition.lowercased().hasPrefix("attachment") ? .download : .allow)
-    }
-    func webView(_ page: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
-    func webView(_ page: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
-    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        do {
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let name = (suggestedFilename as NSString).lastPathComponent
-            let url = dir.appendingPathComponent(["", ".", "..", "/"].contains(name) ? "資料" : name)
-            downloads[ObjectIdentifier(download)] = url
-            completionHandler(url)
-        } catch { completionHandler(nil); showError(error) }
-    }
-    func downloadDidFinish(_ download: WKDownload) {
-        guard let file = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
-        sheet.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItem
-        present(sheet, animated: true)
-    }
-    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) { downloads.removeValue(forKey: ObjectIdentifier(download)); showError(error) }
-    func webView(_ page: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { showError(error) }
-    func webView(_ page: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { showError(error) }
-    func showError(_ error: Error) {
-        let ns = error as NSError
-        guard !(ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled), !(ns.domain == "WebKitErrorDomain" && ns.code == 102), presentedViewController == nil else { return }
-        let alert = UIAlertController(title: "読み込めませんでした", message: ns.localizedDescription, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "閉じる", style: .cancel))
-        present(alert, animated: true)
-    }
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        let alert = UIAlertController(title: frame.request.url?.host, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "キャンセル", style: .cancel) { _ in completionHandler(false) })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
-        present(alert, animated: true)
+extension View {
+    @ViewBuilder func lens() -> some View {
+        if #available(iOS 26.0,*) { self.glassEffect(.regular,in:.rect(cornerRadius:24)) }
+        else { self.background(.regularMaterial,in:RoundedRectangle(cornerRadius:24)) }
     }
 }
-
-private let site = URL(string: "https://edocrates.edogawa-u.ac.jp/")!
-private func address(_ path: String) -> URL {
-    guard !path.isEmpty else { return site }
-    return URL(string: path, relativeTo: site)?.absoluteURL ?? site
+struct CanvasBackground: View {
+    @Environment(\.colorScheme) var scheme
+    var body:some View { ZStack(alignment:.topTrailing){
+        Color(uiColor:.systemGroupedBackground)
+        RadialGradient(colors:[orange.opacity(scheme == .dark ? 0.20 : 0.24),.clear],center:.topTrailing,startRadius:0,endRadius:360)
+    }.ignoresSafeArea() }
 }
-
-struct Entry: Identifiable {
-    let title: String
-    let url: URL
-    let group: String
-    let symbol: String
-    var id: URL { url }
+struct Login:View {
+    @EnvironmentObject var account:Account
+    @State private var name="",password="",busy=false
+    func submit(){guard !busy && !name.isEmpty && !password.isEmpty else{return};busy=true;account.problem=""
+        Task {defer{busy=false};do{try await account.login(name,password);password=""}catch{account.problem=error.localizedDescription}}}
+    var body:some View {ZStack{CanvasBackground();ScrollView{
+        VStack(alignment:.leading,spacing:22){
+            HStack(spacing:8){Circle().fill(orange).frame(width:10,height:10);Text("EDOCRATES").font(.caption.bold()).tracking(2)}
+            Text("エドクラテス").font(.system(.largeTitle,design:.rounded,weight:.bold))
+            Text("江戸川大学 学習支援システム").foregroundStyle(.secondary)
+            VStack(spacing:0){
+                TextField("EDO-NET ID",text:$name).textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Divider().padding(.vertical,14)
+                SecureField("パスワード",text:$password).textContentType(.password).onSubmit(submit)
+            }.padding(22).lens()
+            Button(action:submit){HStack{Text("ログイン").bold();Spacer();if busy{ProgressView()}else{Image(systemName:"arrow.right")}}.padding(17).foregroundStyle(ink).background(orange,in:Capsule())}.disabled(busy || name.isEmpty || password.isEmpty)
+            if !account.problem.isEmpty{Text(account.problem).font(.callout).accessibilityLabel("ログインエラー "+account.problem)}
+        }.padding(26).padding(.top,65).frame(maxWidth:520)
+    }}}
 }
-
-struct Reader: UIViewControllerRepresentable {
-    let url: URL
-    func makeUIViewController(context: Context) -> UINavigationController {
-        let campus = Campus()
-        campus.initialURL = url
-        return UINavigationController(rootViewController: campus)
-    }
-    func updateUIViewController(_ controller: UINavigationController, context: Context) {}
+struct Item:Identifiable {
+    let id:String;let title:String;let subtitle:String;let icon:String;let data:Object
 }
-struct Document: View {
-    let url: URL
-    var body: some View { Reader(url: url).ignoresSafeArea(edges: .bottom).navigationTitle("詳細").navigationBarTitleDisplayMode(.inline) }
+func row(_ o:Object,_ title:String,_ detail:String,_ icon:String)->Item {
+    Item(id:o.str("id").isEmpty ? title+detail : o.str("id"),title:readable(title),subtitle:readable(detail),icon:icon,data:o)
 }
-
-enum Shelf: Equatable {
-    case courses, events, tasks, catalog(URL), activities(URL), assignment(URL)
-    var url: URL {
-        switch self {
-        case .courses: return address("my/")
-        case .tasks: return address("my/")
-        case .catalog(let url): return url
-        case .events: return address("calendar/view.php?view=upcoming")
-        case .activities(let url), .assignment(let url): return url
-        }
-    }
+struct Tile:View {
+    let item:Item
+    var body:some View{HStack(spacing:13){
+        Image(systemName:item.icon).font(.system(size:19,weight:.medium)).foregroundStyle(ocean).frame(width:44,height:44).background(Color(red:255/255,green:236/255,blue:219/255),in:RoundedRectangle(cornerRadius:14))
+        VStack(alignment:.leading,spacing:3){Text(item.title).font(.headline).foregroundStyle(.primary);if !item.subtitle.isEmpty{Text(item.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)}}
+        Spacer(minLength:4);Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+    }.padding(.vertical,10).contentShape(Rectangle())}
 }
-@MainActor final class Loader: NSObject, ObservableObject, WKNavigationDelegate {
-    let browser = WKWebView()
-    let shelf: Shelf
-    @Published var rows: [Entry] = []
-    @Published var status = "読み込み中…"
-    @Published var details: [[String]] = []
-    @Published var instructions = ""
-    @Published var needsLogin = false
-    @Published var busy = true
-    private var revision = 0
-    init(_ shelf: Shelf) {
-        self.shelf = shelf
-        super.init()
-        browser.navigationDelegate = self
-    }
-    func reload() {
-        revision += 1
-        busy = true
-        needsLogin = false
-        status = "読み込み中…"
-        rows = []; details = []; instructions = ""
-        browser.load(URLRequest(url: shelf.url, cachePolicy: .reloadIgnoringLocalCacheData))
-    }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let version = revision
-        let mode: String
-        switch shelf { case .catalog: mode = "catalog"; case .tasks: mode = "tasks"; case .courses: mode = "courses"; case .events: mode = "events"; case .assignment: mode = "assignment"; case .activities: mode = "activities" }
-        Task {
-            do {
-                guard webView.url?.host == site.host else { needsLogin = true; busy = false; return }
-                let result = try await webView.callAsyncJavaScript(Self.extract, arguments: ["mode": mode], in: nil, contentWorld: .page)
-                guard version == revision else { return }
-                guard let payload = result as? [String: Any] else { throw URLError(.cannotParseResponse) }
-                details = payload["details"] as? [[String]] ?? []
-                instructions = payload["instructions"] as? String ?? ""
-                needsLogin = payload["login"] as? Bool == true
-                rows = (payload["rows"] as? [[String:String]] ?? []).compactMap { item in
-                    guard let title = item["title"], let href = item["url"], let url = URL(string: href), url.scheme == "https", url.host == site.host else { return nil }
-                    return Entry(title: title, url: url, group: item["group"] ?? "", symbol: item["symbol"] ?? "doc")
-                }
-                status = shelf == .events ? "表示できる予定はありません" : "表示できる項目はありません"
-                busy = false
-            } catch { if version == revision { fail() } }
-        }
-    }
-    func fail() { busy = false; status = "一覧を取得できませんでした" }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if (error as NSError).code != NSURLErrorCancelled { fail() } }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if (error as NSError).code != NSURLErrorCancelled { fail() } }
-    static let extract = #"""
-    const rows=[], seen=new Set();
-    const clean=s=>(s||'').replace(/\s+/g,' ').trim();
-    function add(title,href,group,symbol){
-      if(!href||!clean(title))return;
-      const url=new URL(href,location.href);
-      if(url.origin!==location.origin||seen.has(url.href))return;
-      seen.add(url.href); rows.push({title:clean(title),url:url.href,group:clean(group),symbol});
-    }
-    if(document.querySelector('input[type=password],body.notloggedin')||location.pathname.includes('/login/'))return {login:true};
-    const main=document.querySelector('[role=main],#region-main')||document;
-    if(mode==='catalog'){
-      for(const a of main.querySelectorAll('.categoryname a,.coursename a,.coursebox h3 a,a[href*="/course/index.php?categoryid="],a[href*="/course/view.php?id="]')){
-        const isCourse=a.pathname.endsWith('/view.php');
-        add(a.textContent,a.href,isCourse?'授業':'年度・学科',isCourse?'book.closed':'folder');
-      }
-    }else if(mode==='tasks'){
-      let after=0;
-      const methodname='core_calendar_get_action_events_by_timesort';
-      while(true){
-        const args={timesortfrom:Math.floor(Date.now()/1000)-86400*30,limitnum:100,aftereventid:after};
-        const response=await fetch('/lib/ajax/service.php?sesskey='+encodeURIComponent(M.cfg.sesskey)+'&info='+methodname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{index:0,methodname,args}])});
-        const [result]=await response.json();if(result.error)throw Error();
-        const events=result.data.events||[];
-        for(const ev of events){
-          if(ev.modulename!=='assign'&&ev.modulename!=='quiz')continue;
-          const due=new Date(ev.timesort*1000).toLocaleDateString('ja-JP',{month:'long',day:'numeric',weekday:'short'});
-          add(ev.name,ev.action?.url||ev.url||(ev.instance&&ev.cmid?'/mod/'+ev.modulename+'/view.php?id='+ev.cmid:null),due,ev.modulename==='assign'?'tray.and.arrow.up':'checklist');
-        }
-        if(events.length<100||events[events.length-1].id===after)break;
-        after=events[events.length-1].id;
-      }
-    }else if(mode==='courses'){
-      try {
-        let offset=0;
-        while(true){
-          const methodname='core_course_get_enrolled_courses_by_timeline_classification';
-          const response=await fetch('/lib/ajax/service.php?sesskey='+encodeURIComponent(M.cfg.sesskey)+'&info='+methodname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{index:0,methodname,args:{classification:'all',limit:100,offset,sort:'fullname'}}])});
-          const [result]=await response.json();
-          if(result.error)throw Error();
-          for(const c of result.data.courses)add(c.fullname,c.viewurl||('/course/view.php?id='+c.id),c.coursecategory||'登録授業','book.closed');
-          const next=result.data.nextoffset;
-          if(result.data.courses.length<100||!(next>offset))break;
-          offset=next;
-        }
-      }catch(e){}
-      for(const a of document.querySelectorAll('a[href*="/course/view.php?id="]')) add(a.getAttribute('title')||a.textContent,a.href,'登録授業','book.closed');
-     }else if(mode==='assignment'){
-      const details=[];
-      for(const r of main.querySelectorAll('.submissionstatustable tr,.feedbacktable tr')){
-        if(r.cells.length===2)details.push([clean(r.cells[0].innerText),clean(r.cells[1].innerText)]);
-      }
-      for(const a of main.querySelectorAll('a[href*="pluginfile.php"],a[href*="action=editsubmission"]'))add(a.innerText||a.title,a.href,'提出・添付ファイル','doc');
-      for(const f of main.querySelectorAll('form')){
-        if(f.querySelector('[name=action][value=editsubmission]')||f.action.includes('action=editsubmission')){
-          const u=new URL(location.href);u.searchParams.set('action','editsubmission');
-          add(f.querySelector('button,input[type=submit]')?.textContent||'提出を編集',u.href,'提出・添付ファイル','tray.and.arrow.up');
-        }
-      }
-      return {rows,details,instructions:clean(main.querySelector('#intro,.activity-description')?.innerText)};
-    }else if(mode==='activities'){
-      for(const a of main.querySelectorAll('a[href*="/mod/"][href*="/view.php"]')){
-        const section=a.closest('li.section,section.section,[data-for=section]');
-        const name=a.querySelector('.instancename')?.cloneNode(true);
-        name?.querySelectorAll('.accesshide,.sr-only').forEach(x=>x.remove());
-        const mod=a.pathname.split('/')[2], icons={assign:'tray.and.arrow.up',quiz:'checklist',forum:'bubble.left.and.bubble.right',resource:'doc',folder:'folder',url:'link',choice:'list.bullet',feedback:'text.bubble'};
-        add(name?.textContent||a.textContent||a.title,a.href,section?.querySelector('.sectionname,.section-title,h3')?.textContent||'授業内容',icons[mod]||'doc.text');
-      }
-    }else{
-      for(const el of main.querySelectorAll('.event,[data-event-id]')){
-        const heading=el.querySelector('.eventname,h3,.name,.card-title');
-        const link=el.querySelector('a[href*="/mod/"],a[href*="event="]');
-        const id=el.dataset.eventId||el.getAttribute('data-event-id');
-        add(heading?.textContent||link?.textContent,link?.href||(id?'/calendar/view.php?view=day&event='+id:null),el.querySelector('time,.date,.dimmed_text')?.textContent||'今後の予定','calendar');
-      }
-    }
-    return {rows};
-    """#
-}
-struct IndexView: View {
-    @StateObject private var loader: Loader
-    @State private var query = ""
-    @State private var showPage = false
-    @State private var filter = 0
-    let shelf: Shelf
-    let title: String
-    init(_ shelf: Shelf, _ title: String) {
-        self.shelf = shelf; self.title = title
-        _loader = StateObject(wrappedValue: Loader(shelf))
-    }
-    var filtered: [Entry] {
-        loader.rows.filter { row in
-            (query.isEmpty || row.title.localizedCaseInsensitiveContains(query)) &&
-            (filter == 0 || (filter == 1 ? row.url.path.contains("/assign/") : ["resource","folder","page","url","book"].contains(row.url.pathComponents.dropFirst(2).first ?? "")))
-        }
-    }
-    var body: some View {
-        List {
-            if case .activities = shelf {
-                Picker("種類", selection: $filter) { Text("すべて").tag(0); Text("課題").tag(1); Text("教材").tag(2) }.pickerStyle(.segmented)
+enum Page {case courses, course(String), tasks, calendar, notifications, grades, conversations, thread(String), search(String)}
+struct Feed:View {
+    let page:Page;let title:String
+    @EnvironmentObject var account:Account
+    @State private var items:[Item]=[],error="",loading=true,query=""
+    func load() async {
+        loading=true;error="";defer{loading=false}
+        do{
+            let uid=account.person.str("userid")
+            switch page {
+            case .courses:
+                let result=try await account.call("core_enrol_get_users_courses",["userid":uid]) as? [Object] ?? []
+                items=result.map{row($0,$0.str("fullname"),$0.str("shortname"),"books.vertical")}
+            case .course(let id):
+                let result=try await account.call("core_course_get_contents",["courseid":id]) as? [Object] ?? []
+                items=result.flatMap{section in section.items("modules").map{row($0,$0.str("name"),section.str("name"),$0.str("modname")=="assign" ? "tray.and.arrow.up":"doc.text")}}
+            case .calendar,.tasks:
+                let isTask:Bool;if case .tasks=page{isTask=true}else{isTask=false}
+                let result=try await account.call(isTask ? "core_calendar_get_action_events_by_timesort":"core_calendar_get_calendar_upcoming_view",isTask ? ["limitnum":"100"]:[:]) as? Object ?? [:]
+                items=result.items("events").filter{!isTask || ["assign","quiz"].contains($0.str("modulename"))}.map{e in
+                    let t=Double(e.str("timestart")) ?? Double(e.str("timesort")) ?? 0
+                    return row(e,e.str("name"),t>0 ? Date(timeIntervalSince1970:t).formatted(date:.abbreviated,time:.shortened):"",isTask ? "checklist":"calendar")}
+            case .notifications:
+                let result=try await account.call("message_popup_get_popup_notifications",["useridto":uid,"limitnum":"100"]) as? Object ?? [:]
+                items=result.items("notifications").map{row($0,$0.str("subject"),$0.str("smallmessage"),"bell")}
+            case .grades:
+                let result=try await account.call("gradereport_overview_get_course_grades",["userid":uid]) as? Object ?? [:]
+                let courses=try await account.call("core_enrol_get_users_courses",["userid":uid]) as? [Object] ?? []
+                items=result.items("grades").map{g in row(g,courses.first{$0.str("id")==g.str("courseid")}?.str("fullname") ?? g.str("courseid"),g.str("grade"),"chart.bar")}
+            case .conversations:
+                let r=try await account.call("core_message_get_conversations",["userid":uid,"limitnum":"100"]) as? Object ?? [:]
+                items=r.items("conversations").map{c in row(c,c.str("name").isEmpty ? (c.items("members").first?.str("fullname") ?? "会話"):c.str("name"),c.items("messages").first?.str("text") ?? "","bubble.left")}
+            case .thread(let id):
+                let r=try await account.call("core_message_get_conversation_messages",["currentuserid":uid,"convid":id,"limitnum":"100"]) as? Object ?? [:]
+                items=r.items("messages").map{row($0,$0.str("text"),"","text.bubble")}
+            case .search(let text):
+                let r=try await account.call("core_course_search_courses",["criterianame":"search","criteriavalue":text,"perpage":"100"]) as? Object ?? [:]
+                items=r.items("courses").map{row($0,$0.str("fullname"),$0.str("categoryname"),"book.closed")}
             }
-            if !loader.instructions.isEmpty { Section("課題の説明") { Text(loader.instructions).textSelection(.enabled) } }
-            if !loader.details.isEmpty { Section("提出状況") { ForEach(loader.details.indices, id: \.self) { i in let pair = loader.details[i]; if pair.count == 2 { VStack(alignment: .leading, spacing: 4) { Text(pair[0]).font(.caption).foregroundStyle(.secondary); Text(pair[1]) } } } } }
-            if loader.busy { ProgressView("読み込み中…") }
-            else if loader.needsLogin { Button("EDO-NETでログイン") { showPage = true } }
-            else if filtered.isEmpty && loader.details.isEmpty && loader.instructions.isEmpty { Text(loader.rows.isEmpty ? loader.status : "一致する項目はありません").foregroundStyle(.secondary) }
-            ForEach(filtered.map(\.group).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }, id: \.self) { group in
-                Section(group) { ForEach(filtered.filter { $0.group == group }) { row in
-                    NavigationLink { if row.url.path == "/course/index.php" { IndexView(.catalog(row.url),row.title) } else if shelf == .courses || row.url.path == "/course/view.php" { IndexView(.activities(row.url), row.title) } else if (shelf == .tasks || row.url != shelf.url) && row.url.path == "/mod/assign/view.php" && !(URLComponents(url: row.url, resolvingAgainstBaseURL:false)?.queryItems?.contains(where: { $0.name == "action" }) ?? false) { IndexView(.assignment(row.url),row.title) } else { Document(url: row.url) } } label: {
-                        Label(row.title, systemImage: row.symbol).padding(.vertical, 6)
-                    }
-                } }
+        }catch{self.error=error.localizedDescription}
+    }
+    @ViewBuilder func detail(_ item:Item)->some View{
+        switch page {
+        case .courses,.search: Feed(page:.course(item.id),title:item.title)
+        case .conversations: Feed(page:.thread(item.id),title:item.title)
+        default: Activity(item:item)
+        }
+    }
+    var body:some View {ZStack{CanvasBackground();ScrollView{
+        LazyVStack(alignment:.leading,spacing:0){
+            if case .courses=page, !items.isEmpty {
+                VStack(alignment:.leading,spacing:14){HStack{Image(systemName:"books.vertical.fill");Spacer();Text(Date.now,format:.dateTime.month().day().weekday()).font(.subheadline)}
+                    Text(account.person.str("fullname")).font(.title2.bold());Text("履修中の授業　"+String(items.count)+"件").font(.subheadline)
+                }.padding(22).foregroundStyle(.white).background(LinearGradient(colors:[ocean,ink],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:26)).padding(.vertical,12)
             }
-        }
-        .navigationTitle(title).searchable(text: $query, prompt: "名前で検索")
-        .toolbar { Button { showPage = true } label: { Image(systemName:"rectangle.and.text.magnifyingglass") }.accessibilityLabel("大学のページを開く") }
-        .task { loader.reload() }
-        .refreshable { loader.reload(); while loader.busy && !Task.isCancelled { try? await Task.sleep(nanoseconds: 120_000_000) } }
-        .sheet(isPresented: $showPage, onDismiss: { loader.reload() }) {
-            VStack(spacing: 0) { HStack { Spacer(); Button("完了") { showPage = false }.padding() }; Reader(url: shelf.url) }
-        }
+            if loading {ProgressView().frame(maxWidth:.infinity).padding()}
+            else if !error.isEmpty {Text(error);Button("もう一度読み込む"){Task{await load()}}}
+            else if items.isEmpty {Label("表示する項目はありません",systemImage:"tray").foregroundStyle(.secondary).padding(.vertical)}
+            ForEach(items.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)}){item in
+                NavigationLink{detail(item)} label:{Tile(item:item)}.buttonStyle(.plain);Divider()
+            }
+        }.padding(.horizontal,22)
+    }.refreshable{await load()}}.navigationTitle(title).searchable(text:$query,prompt:"一覧から探す").task{await load()}
     }
 }
-struct StudentApp: View {
-    var body: some View {
-        TabView {
-            NavigationStack { IndexView(.courses, "マイコース") }.tabItem { Label("授業", systemImage:"books.vertical") }
-            NavigationStack { IndexView(.tasks, "課題・小テスト") }.tabItem { Label("課題",systemImage:"checklist") }
-            NavigationStack { IndexView(.events, "今後の予定") }.tabItem { Label("予定",systemImage:"calendar") }
-            NavigationStack {
-                List {
-                    Section("授業を探す") {
-                        NavigationLink { IndexView(.catalog(address("course/index.php")), "年度・学科") } label: { Label("年度・学科から探す",systemImage:"folder") }
-                        destination("授業名で探す","magnifyingglass","course/search.php")
-                    }
-                    Section("学生メニュー") {
-                        destination("成績","chart.bar","grade/report/overview/index.php")
-                        destination("通知","bell","message/output/popup/notifications.php")
-                        destination("メッセージ","bubble.left.and.bubble.right","message/index.php")
-                        destination("プロフィール","person.crop.circle","user/profile.php")
-                    }
-                    Section("サポート") {
-                        destination("学生向けマニュアル","book","mod/resource/view.php?id=75847")
-                        destination("よくある質問","questionmark.circle","mod/page/view.php?id=136335")
-                        NavigationLink { Document(url: site) } label: { Label("サイトホーム", systemImage: "house") }
-                    }
-                }.navigationTitle("その他")
-            }.tabItem { Label("その他",systemImage:"ellipsis.circle") }
-        }
+struct Activity:View {
+    let item:Item
+    @EnvironmentObject var account:Account
+    @State private var canAttach=false, pick=false, confirming=false, canFinalize=false
+    @State private var selected:URL?
+    @State private var assignID=""
+    @State private var info="",error="",files:[Object]=[],preview:URL?,loading=false
+    var module:String{item.data.str("modname").isEmpty ? item.data.str("modulename"):item.data.str("modname")}
+    func load() async{
+        let o=item.data
+        info=readable([o.str("description"),o.str("fullmessage"),o.str("text")].first{ !$0.isEmpty } ?? item.subtitle)
+        files=o.items("contents").filter{!$0.str("fileurl").isEmpty && $0.str("type") != "url"}
+        guard module=="assign" else{return}
+        let id=o.str("instance").isEmpty ? o.str("instanceid"):o.str("instance")
+        guard !id.isEmpty else{return}
+        assignID=id
+        do{let result=try await account.call("mod_assign_get_submission_status",["assignid":id]) as? Object ?? [:]
+            let sub=result.object("lastattempt").object("submission")
+            let state=["new":"未提出","submitted":"提出済み","draft":"下書き","reopened":"再提出受付中"][sub.str("status")] ?? sub.str("status")
+            if !state.isEmpty {info+="\n\n提出状況　"+state}
+            let last=result.object("lastattempt")
+            let plugins=sub.items("plugins")
+            for plugin in plugins{for area in plugin.items("fileareas"){files+=area.items("files")}}
+            canAttach = (last["canedit"] as? Bool == true) && plugins.contains{$0.str("type")=="file"} && plugins.flatMap{$0.items("fileareas")}.flatMap{$0.items("files")}.isEmpty
+            canFinalize = last["cansubmit"] as? Bool == true && sub.str("status")=="draft"
+        }catch{self.error=error.localizedDescription}
     }
-    func destination(_ title: String,_ icon: String,_ path: String) -> some View {
-        NavigationLink { Document(url: address(path)) } label: { Label(title, systemImage:icon) }
-    }
+    var body:some View {ScrollView{VStack(alignment:.leading,spacing:18){
+        Text(item.title).font(.title2.bold());if !info.isEmpty{Text(info).textSelection(.enabled)}
+        ForEach(files.indices,id:\.self){i in Button{loading=true;Task{defer{loading=false};do{preview=try await account.file(files[i])}catch{self.error=error.localizedDescription}}} label:{Label(files[i].str("filename"),systemImage:"doc")}.disabled(loading)}
+        if canAttach {Button{pick=true}label:{Label(selected?.lastPathComponent ?? "提出ファイルを選ぶ",systemImage:"paperclip")};if selected != nil{Button("このファイルを保存"){confirming=true}}}
+        if canFinalize && selected == nil {Button("提出内容を確定"){confirming=true}}
+        if loading{ProgressView()};if !error.isEmpty{Text(error).font(.callout)}
+    }.frame(maxWidth:.infinity,alignment:.leading).padding(22)}.navigationTitle("詳細").navigationBarTitleDisplayMode(.inline).quickLookPreview($preview)
+        .fileImporter(isPresented:$pick,allowedContentTypes:[.data]){result in do{selected=try result.get()}catch{self.error=error.localizedDescription}}
+        .confirmationDialog(selected == nil ? "提出内容を確定しますか？" : "選んだファイルを大学に送信しますか？",isPresented:$confirming){
+            Button(selected == nil ? "提出を確定" : "ファイルを保存"){Task{loading=true;error="";defer{loading=false};do{
+                let response:Any
+                if let source=selected {let draft=try await account.upload(source);response=try await account.call("mod_assign_save_submission",["assignmentid":assignID,"plugindata[files_filemanager]":draft])}
+                else{response=try await account.call("mod_assign_submit_for_grading",["assignmentid":assignID,"acceptsubmissionstatement":"0"])}
+                if let warnings=response as? [Object],let first=warnings.first{throw Problem(message:first.str("message"))}
+                selected=nil;canAttach=false;canFinalize=false;await load()
+            }catch{self.error=error.localizedDescription}}}
+        }.disabled(loading).task{await load()}}
+}
+struct Profile:View {
+    @EnvironmentObject var account:Account
+    @State private var user:Object=[:],error="",search="",confirm=false
+    var body:some View {ScrollView{VStack(alignment:.leading,spacing:18){
+        VStack(alignment:.leading,spacing:12){
+            Image(systemName:"person.crop.circle.fill").font(.largeTitle).foregroundStyle(orange)
+            Text(account.person.str("fullname")).font(.title.bold())
+            Text(account.person.str("username")).foregroundStyle(.secondary)
+            ForEach(["email","department","institution"],id:\.self){k in if !user.str(k).isEmpty{Text(user.str(k)).font(.callout)}}
+        }.padding(22).frame(maxWidth:.infinity,alignment:.leading).lens()
+        TextField("大学の授業を検索",text:$search).textFieldStyle(.roundedBorder)
+        if !search.isEmpty{NavigationLink("「"+search+"」を検索"){Feed(page:.search(search),title:"授業を探す")}}
+        menu("成績","chart.bar",.grades);menu("通知","bell",.notifications);menu("メッセージ","bubble.left.and.bubble.right",.conversations)
+        if !error.isEmpty{Text(error).font(.footnote)}
+        Button("ログアウト",role:.destructive){confirm=true}
+    }.padding(22)}.background(CanvasBackground()).navigationTitle("プロフィール").confirmationDialog("ログアウトしますか？",isPresented:$confirm){Button("ログアウト",role:.destructive){account.logout()}}.task{
+        do{let r=try await account.call("core_user_get_users_by_field",["field":"id","values[0]":account.person.str("userid")]) as? [Object];user=r?.first ?? [:]}catch{self.error=error.localizedDescription}
+    }}
+    func menu(_ title:String,_ icon:String,_ page:Page)->some View{NavigationLink{Feed(page:page,title:title)} label:{Tile(item:row([:],title,"",icon))}.buttonStyle(.plain)}
+}
+@main struct EdocratesApp:App {
+    @StateObject private var account=Account()
+    var body:some Scene {WindowGroup{Group{
+        if account.restoring{ProgressView().task{await account.restore()}}
+        else if account.signedIn{TabView{
+            NavigationStack{Feed(page:.courses,title:"マイコース")}.tabItem{Label("授業",systemImage:"books.vertical")}
+            NavigationStack{Feed(page:.tasks,title:"課題")}.tabItem{Label("課題",systemImage:"checklist")}
+            NavigationStack{Feed(page:.calendar,title:"予定")}.tabItem{Label("予定",systemImage:"calendar")}
+            NavigationStack{Profile()}.tabItem{Label("自分",systemImage:"person.crop.circle")}
+        }}else{Login()}
+    }.environmentObject(account).tint(orange)}}
 }
