@@ -116,7 +116,10 @@ final class Campus: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDown
 }
 
 private let site = URL(string: "https://edocrates.edogawa-u.ac.jp/")!
-private func address(_ path: String) -> URL { URL(string: path, relativeTo: site)!.absoluteURL }
+private func address(_ path: String) -> URL {
+    guard !path.isEmpty else { return site }
+    return URL(string: path, relativeTo: site)?.absoluteURL ?? site
+}
 
 struct Entry: Identifiable {
     let title: String
@@ -344,7 +347,7 @@ struct StudentApp: View {
                     Section("サポート") {
                         destination("学生向けマニュアル","book","mod/resource/view.php?id=75847")
                         destination("よくある質問","questionmark.circle","mod/page/view.php?id=136335")
-                        destination("サイトホーム","house","")
+                        NavigationLink { Document(url: site) } label: { Label("サイトホーム", systemImage: "house") }
                     }
                 }.navigationTitle("その他")
             }.tabItem { Label("その他",systemImage:"ellipsis.circle") }
