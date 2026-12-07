@@ -115,7 +115,9 @@ struct CanvasBackground: View {
 }
 struct Login:View {
     @EnvironmentObject var account:Account
-    @State private var name="",password="",busy=false
+    @State private var name=""
+    @State private var password=""
+    @State private var busy=false
     func submit(){guard !busy && !name.isEmpty && !password.isEmpty else{return};busy=true;account.problem=""
         Task {defer{busy=false};do{try await account.login(name,password);password=""}catch{account.problem=error.localizedDescription}}}
     var body:some View {ZStack{CanvasBackground();ScrollView{
@@ -151,7 +153,10 @@ enum Page {case courses, course(String), tasks, calendar, notifications, grades,
 struct Feed:View {
     let page:Page;let title:String
     @EnvironmentObject var account:Account
-    @State private var items:[Item]=[],error="",loading=true,query=""
+    @State private var items:[Item]=[]
+    @State private var error=""
+    @State private var loading=true
+    @State private var query=""
     func load() async {
         loading=true;error="";defer{loading=false}
         do{
@@ -215,10 +220,17 @@ struct Feed:View {
 struct Activity:View {
     let item:Item
     @EnvironmentObject var account:Account
-    @State private var canAttach=false, pick=false, confirming=false, canFinalize=false
+    @State private var canAttach=false
+    @State private var pick=false
+    @State private var confirming=false
+    @State private var canFinalize=false
     @State private var selected:URL?
     @State private var assignID=""
-    @State private var info="",error="",files:[Object]=[],preview:URL?,loading=false
+    @State private var info=""
+    @State private var error=""
+    @State private var files:[Object]=[]
+    @State private var preview:URL?
+    @State private var loading=false
     var module:String{item.data.str("modname").isEmpty ? item.data.str("modulename"):item.data.str("modname")}
     func load() async{
         let o=item.data
@@ -259,7 +271,10 @@ struct Activity:View {
 }
 struct Profile:View {
     @EnvironmentObject var account:Account
-    @State private var user:Object=[:],error="",search="",confirm=false
+    @State private var user:Object=[:]
+    @State private var error=""
+    @State private var search=""
+    @State private var confirm=false
     var body:some View {ScrollView{VStack(alignment:.leading,spacing:18){
         VStack(alignment:.leading,spacing:12){
             Image(systemName:"person.crop.circle.fill").font(.largeTitle).foregroundStyle(orange)
