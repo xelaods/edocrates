@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - run: bash build.sh
@@ -16,3 +16,12 @@ jobs:
           name: Edocrates-unsigned
           path: build/Edocrates.ipa
           if-no-files-found: error
+      - name: Capture native login screen
+        run: |
+          xcrun simctl launch booted jp.xelaods.edocrates
+          sleep 3
+          xcrun simctl io booted screenshot build/Login.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Edocrates-Login
+          path: build/Login.png
