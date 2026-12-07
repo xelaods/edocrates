@@ -32,9 +32,18 @@ final class Stub: URLProtocol {
         Stub.responses = [invalid, valid]
         do { _ = try await account.call("mod_assign_save_submission"); fatalError("Unexpected success") } catch {}
         precondition(account.signedIn && Stub.responses.isEmpty)
-        Stub.responses = [invalid, invalid]
-        do { _ = try await account.call("core_enrol_get_users_courses"); fatalError("Expected expiration") } catch {}
-        precondition(!account.signedIn && Stub.responses.isEmpty)
+        Stub.responses = [invalid,invalid,#"{"token":"renewed"}"#,"[]"]
+        _ = try await account.call("core_enrol_get_users_courses")
+        precondition(account.signedIn && !account.reconnectNeeded && Stub.responses.isEmpty)
+        Stub.responses = [invalid,invalid,#"{"token":"renewed-again"}"#]
+        do { _ = try await account.call("mod_assign_save_submission"); fatalError("Repeated write") } catch {}
+        precondition(account.signedIn && Stub.responses.isEmpty)
+        account.logout()
+        Stub.responses = [#"{"token":"fixture"}"#, valid, invalid, invalid]
+        try await account.login("fixture","fixture",keepForSession:false)
+        do { _ = try await account.call("core_enrol_get_users_courses"); fatalError("Expected reconnect prompt") } catch {}
+        precondition(account.signedIn && account.reconnectNeeded && Stub.responses.isEmpty)
+        account.logout()
         print("Session regression checks passed")
     }
 }
