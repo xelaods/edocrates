@@ -9,24 +9,21 @@ import plistlib
 from pathlib import Path
 from subprocess import check_output
 target=Path('build/Payload/Edocrates.app')
-info=dict(CFBundleIdentifier='jp.xelaods.edocrates', CFBundleName='Edocrates', CFBundleDisplayName='エドクラテス', CFBundleExecutable='Edocrates',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',CFBundleShortVersionString='1.0.0',CFBundleVersion='1',MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UIDeviceFamily=[1],CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIRequiredDeviceCapabilities=['arm64'],UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'])
-# Render the open-book icon at both iPhone scales.
-import zlib, struct, math
-def distance(x,y,a,b):
-    dx,dy=b[0]-a[0],b[1]-a[1]
-    t=max(0,min(1,((x-a[0])*dx+(y-a[1])*dy)/(dx*dx+dy*dy)))
-    return math.hypot(x-a[0]-t*dx,y-a[1]-t*dy)
-lines=[((.19,.29),(.5,.39)),((.5,.39),(.81,.29)),((.19,.29),(.19,.65)),((.19,.65),(.5,.75)),((.5,.75),(.81,.65)),((.81,.65),(.81,.29)),((.5,.39),(.5,.75))]
+info=dict(CFBundleIdentifier='jp.xelaods.edocrates', CFBundleName='Edocrates', CFBundleDisplayName='エドクラテス', CFBundleExecutable='Edocrates',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',CFBundleShortVersionString='2.0.0',CFBundleVersion='2',MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UIDeviceFamily=[1],CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIRequiredDeviceCapabilities=['arm64'],UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'])
+# Use the university's published compact logo. Resolve its current revision first.
+import re, urllib.request, urllib.parse, html
+from subprocess import run
+root='https://edocrates.edogawa-u.ac.jp/'
+page=urllib.request.urlopen(root,timeout=30).read().decode('utf-8','replace')
+sources=[html.unescape(s) for s in re.findall(r'<img[^>]+src=["\']([^"\']+)',page,re.I)]
+logo=next((s for s in sources if 'logocompact' in s or 'edocla_logo' in s),root+'pluginfile.php/1/core_admin/logocompact/0x35/1709167034/edocla_logo03.png')
+url=urllib.parse.urljoin(root,logo)
+assert urllib.parse.urlparse(url).hostname=='edocrates.edogawa-u.ac.jp'
+Path('build/logo').write_bytes(urllib.request.urlopen(url,timeout=30).read())
 for n,suffix in [(120,'@2x'),(180,'@3x')]:
-    data=bytearray()
-    for j in range(n):
-        data.append(0)
-        for i in range(n):
-            d=min(distance((i+.5)/n,(j+.5)/n,a,b) for a,b in lines)
-            alpha=max(0,min(1,(.019-d)*n+.5))
-            data.extend(round(v+(248-v)*alpha) for v in (23,38+int(17*j/n),62+int(18*j/n)))
-    def chunk(k,d): return struct.pack('>I',len(d))+k+d+struct.pack('>I',zlib.crc32(k+d))
-    (target/('AppIcon60'+suffix+'.png')).write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',n,n,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(data))+chunk(b'IEND',b''))
+    out=str(target/('AppIcon60'+suffix+'.png'))
+    run(['sips','-s','format','png','-Z',str(n),'build/logo','--out',out],check=True)
+    run(['sips','--padToHeightWidth',str(n),str(n),'--padColor','FFFFFF',out],check=True)
 info['CFBundleIcons']={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['AppIcon60']}}
 (target/'Info.plist').write_bytes(plistlib.dumps(info))
 PY
