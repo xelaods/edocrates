@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 import WebKit
 import SafariServices
@@ -7,7 +8,7 @@ final class App: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = UINavigationController(rootViewController: Campus())
+        window.rootViewController = UIHostingController(rootView: StudentApp())
         window.makeKeyAndVisible()
         self.window = window
         return true
@@ -16,6 +17,7 @@ final class App: UIResponder, UIApplicationDelegate {
 
 final class Campus: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let base = URL(string: "https://edocrates.edogawa-u.ac.jp")!
+    var initialURL: URL?
     let web = WKWebView()
     let progress = UIProgressView(progressViewStyle: .bar)
     var observation: NSKeyValueObservation?
@@ -58,7 +60,7 @@ final class Campus: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDown
             self?.syncHistory()
         }
         syncHistory()
-        open("my/")
+        web.load(URLRequest(url: initialURL ?? base.appendingPathComponent("my/")))
     }
     func syncHistory() { back.isEnabled = web.canGoBack; forward.isEnabled = web.canGoForward }
     func open(_ path: String) { web.load(URLRequest(url: base.appendingPathComponent(path))) }
@@ -115,5 +117,221 @@ final class Campus: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDown
         alert.addAction(UIAlertAction(title: "キャンセル", style: .cancel) { _ in completionHandler(false) })
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
         present(alert, animated: true)
+    }
+}
+
+private let site = URL(string: "https://edocrates.edogawa-u.ac.jp/")!
+private func address(_ path: String) -> URL { URL(string: path, relativeTo: site)!.absoluteURL }
+
+struct Entry: Identifiable {
+    let title: String
+    let url: URL
+    let group: String
+    let symbol: String
+    var id: URL { url }
+}
+
+struct Reader: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let campus = Campus()
+        campus.initialURL = url
+        return UINavigationController(rootViewController: campus)
+    }
+    func updateUIViewController(_ controller: UINavigationController, context: Context) {}
+}
+struct Document: View {
+    let url: URL
+    var body: some View { Reader(url: url).ignoresSafeArea(edges: .bottom).navigationTitle("詳細").navigationBarTitleDisplayMode(.inline) }
+}
+
+enum Shelf: Equatable {
+    case courses, events, activities(URL), assignment(URL)
+    var url: URL {
+        switch self {
+        case .courses: return address("my/")
+        case .events: return address("calendar/view.php?view=upcoming")
+        case .activities(let url), .assignment(let url): return url
+        }
+    }
+}
+@MainActor final class Loader: NSObject, ObservableObject, WKNavigationDelegate {
+    let browser = WKWebView()
+    let shelf: Shelf
+    @Published var rows: [Entry] = []
+    @Published var status = "読み込み中…"
+    @Published var details: [[String]] = []
+    @Published var instructions = ""
+    @Published var needsLogin = false
+    @Published var busy = true
+    private var revision = 0
+    init(_ shelf: Shelf) {
+        self.shelf = shelf
+        super.init()
+        browser.navigationDelegate = self
+    }
+    func reload() {
+        revision += 1
+        busy = true
+        needsLogin = false
+        status = "読み込み中…"
+        rows = []; details = []; instructions = ""
+        browser.load(URLRequest(url: shelf.url, cachePolicy: .reloadIgnoringLocalCacheData))
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let version = revision
+        let mode: String
+        switch shelf { case .courses: mode = "courses"; case .events: mode = "events"; case .assignment: mode = "assignment"; case .activities: mode = "activities" }
+        Task {
+            do {
+                guard webView.url?.host == site.host else { needsLogin = true; busy = false; return }
+                let result = try await webView.callAsyncJavaScript(Self.extract, arguments: ["mode": mode], in: nil, contentWorld: .page)
+                guard version == revision else { return }
+                guard let payload = result as? [String: Any] else { throw URLError(.cannotParseResponse) }
+                details = payload["details"] as? [[String]] ?? []
+                instructions = payload["instructions"] as? String ?? ""
+                needsLogin = payload["login"] as? Bool == true
+                rows = (payload["rows"] as? [[String:String]] ?? []).compactMap { item in
+                    guard let title = item["title"], let href = item["url"], let url = URL(string: href), url.scheme == "https", url.host == site.host else { return nil }
+                    return Entry(title: title, url: url, group: item["group"] ?? "", symbol: item["symbol"] ?? "doc")
+                }
+                status = shelf == .events ? "表示できる予定はありません" : "表示できる項目はありません"
+                busy = false
+            } catch { if version == revision { fail() } }
+        }
+    }
+    func fail() { busy = false; status = "一覧を取得できませんでした" }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if (error as NSError).code != NSURLErrorCancelled { fail() } }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if (error as NSError).code != NSURLErrorCancelled { fail() } }
+    static let extract = #"""
+    const rows=[], seen=new Set();
+    const clean=s=>(s||'').replace(/\s+/g,' ').trim();
+    function add(title,href,group,symbol){
+      if(!href||!clean(title))return;
+      const url=new URL(href,location.href);
+      if(url.origin!==location.origin||seen.has(url.href))return;
+      seen.add(url.href); rows.push({title:clean(title),url:url.href,group:clean(group),symbol});
+    }
+    if(document.querySelector('input[type=password],body.notloggedin')||location.pathname.includes('/login/'))return {login:true};
+    const main=document.querySelector('[role=main],#region-main')||document;
+    if(mode==='courses'){
+      try {
+        let offset=0;
+        while(true){
+          const methodname='core_course_get_enrolled_courses_by_timeline_classification';
+          const response=await fetch('/lib/ajax/service.php?sesskey='+encodeURIComponent(M.cfg.sesskey)+'&info='+methodname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{index:0,methodname,args:{classification:'all',limit:100,offset,sort:'fullname'}}])});
+          const [result]=await response.json();
+          if(result.error)throw Error();
+          for(const c of result.data.courses)add(c.fullname,c.viewurl||('/course/view.php?id='+c.id),c.coursecategory||'登録授業','book.closed');
+          const next=result.data.nextoffset;
+          if(result.data.courses.length<100||!(next>offset))break;
+          offset=next;
+        }
+      }catch(e){}
+      for(const a of document.querySelectorAll('a[href*="/course/view.php?id="]')) add(a.getAttribute('title')||a.textContent,a.href,'登録授業','book.closed');
+     }else if(mode==='assignment'){
+      const details=[];
+      for(const r of main.querySelectorAll('.submissionstatustable tr,.feedbacktable tr')){
+        if(r.cells.length===2)details.push([clean(r.cells[0].innerText),clean(r.cells[1].innerText)]);
+      }
+      for(const a of main.querySelectorAll('a[href*="pluginfile.php"],a[href*="action=editsubmission"]'))add(a.innerText||a.title,a.href,'提出・添付ファイル','doc');
+      for(const f of main.querySelectorAll('form')){
+        if(f.querySelector('[name=action][value=editsubmission]')||f.action.includes('action=editsubmission')){
+          const u=new URL(location.href);u.searchParams.set('action','editsubmission');
+          add(f.querySelector('button,input[type=submit]')?.textContent||'提出を編集',u.href,'提出・添付ファイル','tray.and.arrow.up');
+        }
+      }
+      return {rows,details,instructions:clean(main.querySelector('#intro,.activity-description')?.innerText)};
+    }else if(mode==='activities'){
+      for(const a of main.querySelectorAll('a[href*="/mod/"][href*="/view.php"]')){
+        const section=a.closest('li.section,section.section,[data-for=section]');
+        const name=a.querySelector('.instancename')?.cloneNode(true);
+        name?.querySelectorAll('.accesshide,.sr-only').forEach(x=>x.remove());
+        const mod=a.pathname.split('/')[2], icons={assign:'tray.and.arrow.up',quiz:'checklist',forum:'bubble.left.and.bubble.right',resource:'doc',folder:'folder',url:'link',choice:'list.bullet',feedback:'text.bubble'};
+        add(name?.textContent||a.textContent||a.title,a.href,section?.querySelector('.sectionname,.section-title,h3')?.textContent||'授業内容',icons[mod]||'doc.text');
+      }
+    }else{
+      for(const el of main.querySelectorAll('.event,[data-event-id]')){
+        const heading=el.querySelector('.eventname,h3,.name,.card-title');
+        const link=el.querySelector('a[href*="/mod/"],a[href*="event="]');
+        const id=el.dataset.eventId||el.getAttribute('data-event-id');
+        add(heading?.textContent||link?.textContent,link?.href||(id?'/calendar/view.php?view=day&event='+id:null),el.querySelector('time,.date,.dimmed_text')?.textContent||'今後の予定','calendar');
+      }
+    }
+    return {rows};
+    """#
+}
+struct IndexView: View {
+    @StateObject private var loader: Loader
+    @State private var query = ""
+    @State private var showPage = false
+    @State private var filter = 0
+    let shelf: Shelf
+    let title: String
+    init(_ shelf: Shelf, _ title: String) {
+        self.shelf = shelf; self.title = title
+        _loader = StateObject(wrappedValue: Loader(shelf))
+    }
+    var filtered: [Entry] {
+        loader.rows.filter { row in
+            (query.isEmpty || row.title.localizedCaseInsensitiveContains(query)) &&
+            (filter == 0 || (filter == 1 ? row.url.path.contains("/assign/") : ["resource","folder","page","url","book"].contains(row.url.pathComponents.dropFirst(2).first ?? "")))
+        }
+    }
+    var body: some View {
+        List {
+            if case .activities = shelf {
+                Picker("種類", selection: $filter) { Text("すべて").tag(0); Text("課題").tag(1); Text("教材").tag(2) }.pickerStyle(.segmented)
+            }
+            if !loader.instructions.isEmpty { Section("課題の説明") { Text(loader.instructions).textSelection(.enabled) } }
+            if !loader.details.isEmpty { Section("提出状況") { ForEach(loader.details.indices, id: \.self) { i in let pair = loader.details[i]; if pair.count == 2 { VStack(alignment: .leading, spacing: 4) { Text(pair[0]).font(.caption).foregroundStyle(.secondary); Text(pair[1]) } } } } }
+            if loader.busy { ProgressView("読み込み中…") }
+            else if loader.needsLogin { Button("EDO-NETでログイン") { showPage = true } }
+            else if filtered.isEmpty && loader.details.isEmpty && loader.instructions.isEmpty { Text(loader.rows.isEmpty ? loader.status : "一致する項目はありません").foregroundStyle(.secondary) }
+            ForEach(filtered.map(\.group).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }, id: \.self) { group in
+                Section(group) { ForEach(filtered.filter { $0.group == group }) { row in
+                    NavigationLink { if shelf == .courses { IndexView(.activities(row.url), row.title) } else if case .activities = shelf, row.url.path.contains("/assign/") { IndexView(.assignment(row.url),row.title) } else { Document(url: row.url) } } label: {
+                        Label(row.title, systemImage: row.symbol).padding(.vertical, 6)
+                    }
+                } }
+            }
+        }
+        .navigationTitle(title).searchable(text: $query, prompt: "名前で検索")
+        .toolbar { Button { showPage = true } label: { Image(systemName:"rectangle.and.text.magnifyingglass") }.accessibilityLabel("大学のページを開く") }
+        .task { loader.reload() }
+        .refreshable { loader.reload(); while loader.busy && !Task.isCancelled { try? await Task.sleep(nanoseconds: 120_000_000) } }
+        .sheet(isPresented: $showPage, onDismiss: { loader.reload() }) {
+            VStack(spacing: 0) { HStack { Spacer(); Button("完了") { showPage = false }.padding() }; Reader(url: shelf.url) }
+        }
+    }
+}
+struct StudentApp: View {
+    var body: some View {
+        TabView {
+            NavigationStack { IndexView(.courses, "マイコース") }.tabItem { Label("授業", systemImage:"books.vertical") }
+            NavigationStack { IndexView(.events, "今後の予定") }.tabItem { Label("予定",systemImage:"calendar") }
+            NavigationStack {
+                List {
+                    Section("授業を探す") {
+                        destination("年度・学科から探す","folder","course/index.php")
+                        destination("授業名で探す","magnifyingglass","course/search.php")
+                    }
+                    Section("学生メニュー") {
+                        destination("成績","chart.bar","grade/report/overview/index.php")
+                        destination("通知","bell","message/output/popup/notifications.php")
+                        destination("メッセージ","bubble.left.and.bubble.right","message/index.php")
+                        destination("プロフィール","person.crop.circle","user/profile.php")
+                    }
+                    Section("サポート") {
+                        destination("学生向けマニュアル","book","mod/resource/view.php?id=75847")
+                        destination("よくある質問","questionmark.circle","mod/page/view.php?id=136335")
+                        destination("サイトホーム","house","")
+                    }
+                }.navigationTitle("その他")
+            }.tabItem { Label("その他",systemImage:"ellipsis.circle") }
+        }
+    }
+    func destination(_ title: String,_ icon: String,_ path: String) -> some View {
+        NavigationLink { Document(url: address(path)) } label: { Label(title, systemImage:icon) }
     }
 }
