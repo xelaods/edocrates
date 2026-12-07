@@ -146,10 +146,12 @@ struct Document: View {
 }
 
 enum Shelf: Equatable {
-    case courses, events, activities(URL), assignment(URL)
+    case courses, events, tasks, catalog(URL), activities(URL), assignment(URL)
     var url: URL {
         switch self {
         case .courses: return address("my/")
+        case .tasks: return address("my/")
+        case .catalog(let url): return url
         case .events: return address("calendar/view.php?view=upcoming")
         case .activities(let url), .assignment(let url): return url
         }
@@ -181,7 +183,7 @@ enum Shelf: Equatable {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let version = revision
         let mode: String
-        switch shelf { case .courses: mode = "courses"; case .events: mode = "events"; case .assignment: mode = "assignment"; case .activities: mode = "activities" }
+        switch shelf { case .catalog: mode = "catalog"; case .tasks: mode = "tasks"; case .courses: mode = "courses"; case .events: mode = "events"; case .assignment: mode = "assignment"; case .activities: mode = "activities" }
         Task {
             do {
                 guard webView.url?.host == site.host else { needsLogin = true; busy = false; return }
@@ -214,7 +216,28 @@ enum Shelf: Equatable {
     }
     if(document.querySelector('input[type=password],body.notloggedin')||location.pathname.includes('/login/'))return {login:true};
     const main=document.querySelector('[role=main],#region-main')||document;
-    if(mode==='courses'){
+    if(mode==='catalog'){
+      for(const a of main.querySelectorAll('.categoryname a,.coursename a,.coursebox h3 a,a[href*="/course/index.php?categoryid="],a[href*="/course/view.php?id="]')){
+        const isCourse=a.pathname.endsWith('/view.php');
+        add(a.textContent,a.href,isCourse?'授業':'年度・学科',isCourse?'book.closed':'folder');
+      }
+    }else if(mode==='tasks'){
+      let after=0;
+      const methodname='core_calendar_get_action_events_by_timesort';
+      while(true){
+        const args={timesortfrom:Math.floor(Date.now()/1000)-86400*30,limitnum:100,aftereventid:after};
+        const response=await fetch('/lib/ajax/service.php?sesskey='+encodeURIComponent(M.cfg.sesskey)+'&info='+methodname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{index:0,methodname,args}])});
+        const [result]=await response.json();if(result.error)throw Error();
+        const events=result.data.events||[];
+        for(const ev of events){
+          if(ev.modulename!=='assign'&&ev.modulename!=='quiz')continue;
+          const due=new Date(ev.timesort*1000).toLocaleDateString('ja-JP',{month:'long',day:'numeric',weekday:'short'});
+          add(ev.name,ev.action?.url||ev.url||(ev.instance&&ev.cmid?'/mod/'+ev.modulename+'/view.php?id='+ev.cmid:null),due,ev.modulename==='assign'?'tray.and.arrow.up':'checklist');
+        }
+        if(events.length<100||events[events.length-1].id===after)break;
+        after=events[events.length-1].id;
+      }
+    }else if(mode==='courses'){
       try {
         let offset=0;
         while(true){
@@ -290,7 +313,7 @@ struct IndexView: View {
             else if filtered.isEmpty && loader.details.isEmpty && loader.instructions.isEmpty { Text(loader.rows.isEmpty ? loader.status : "一致する項目はありません").foregroundStyle(.secondary) }
             ForEach(filtered.map(\.group).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }, id: \.self) { group in
                 Section(group) { ForEach(filtered.filter { $0.group == group }) { row in
-                    NavigationLink { if shelf == .courses { IndexView(.activities(row.url), row.title) } else if case .activities = shelf, row.url.path.contains("/assign/") { IndexView(.assignment(row.url),row.title) } else { Document(url: row.url) } } label: {
+                    NavigationLink { if row.url.path == "/course/index.php" { IndexView(.catalog(row.url),row.title) } else if shelf == .courses || row.url.path == "/course/view.php" { IndexView(.activities(row.url), row.title) } else if (shelf == .tasks || row.url != shelf.url) && row.url.path == "/mod/assign/view.php" && !(URLComponents(url: row.url, resolvingAgainstBaseURL:false)?.queryItems?.contains(where: { $0.name == "action" }) ?? false) { IndexView(.assignment(row.url),row.title) } else { Document(url: row.url) } } label: {
                         Label(row.title, systemImage: row.symbol).padding(.vertical, 6)
                     }
                 } }
@@ -309,11 +332,12 @@ struct StudentApp: View {
     var body: some View {
         TabView {
             NavigationStack { IndexView(.courses, "マイコース") }.tabItem { Label("授業", systemImage:"books.vertical") }
+            NavigationStack { IndexView(.tasks, "課題・小テスト") }.tabItem { Label("課題",systemImage:"checklist") }
             NavigationStack { IndexView(.events, "今後の予定") }.tabItem { Label("予定",systemImage:"calendar") }
             NavigationStack {
                 List {
                     Section("授業を探す") {
-                        destination("年度・学科から探す","folder","course/index.php")
+                        NavigationLink { IndexView(.catalog(address("course/index.php")), "年度・学科") } label: { Label("年度・学科から探す",systemImage:"folder") }
                         destination("授業名で探す","magnifyingglass","course/search.php")
                     }
                     Section("学生メニュー") {
