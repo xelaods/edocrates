@@ -39,6 +39,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     private var renewal: Task<String,Error>?
     private var sessionID = UUID()
     init(network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network }
+    @Published var functions:Set<String> = []
     private var token = ""
     func restore() async {
         defer { restoring = false }
@@ -51,7 +52,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     func identify() async throws {
         let info = try await call("core_webservice_get_site_info") as? Object ?? [:]
         guard !info.str("userid").isEmpty else {throw Problem(message:"アカウント情報を取得できませんでした。")}
-        person = info; signedIn = true; problem = ""
+        functions=Set(info.items("functions").map{$0.str("name")}); person = info; signedIn = true; problem = ""
     }
     func login(_ user:String,_ password:String, keepForSession:Bool = true) async throws {
         let response = try await post("login/token.php",["username":user.trimmingCharacters(in:.whitespacesAndNewlines),"password":password,"service":"moodle_mobile_app"]) as? Object
@@ -82,6 +83,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     }
     func call(_ fn:String,_ args:[String:String]=[:]) async throws -> Any {
         guard !token.isEmpty else {throw Problem(message:"再ログインしてください。")}
+        if !functions.isEmpty && !functions.contains(fn) { throw Problem(message:"大学側のアプリAPIでこの機能が公開されていません（"+fn+"）。") }
         let session = sessionID
         let parameters = args.merging(["wsfunction":fn,"wstoken":token,"moodlewsrestformat":"json"]){_,v in v}
         let endpoint = "webservice/rest/server.php"
@@ -248,12 +250,26 @@ struct Feed:View {
             case .course(let id):
                 let result=try await account.call("core_course_get_contents",["courseid":id]) as? [Object] ?? []
                 items=result.flatMap{section in section.items("modules").map{row($0.merging(["courseid":id]){old,_ in old},$0.str("name"),section.str("name"),$0.str("modname")=="assign" ? "tray.and.arrow.up":"doc.text")}}
-            case .calendar,.tasks:
-                let isTask:Bool;if case .tasks=page{isTask=true}else{isTask=false}
-                let result=try await account.call(isTask ? "core_calendar_get_action_events_by_timesort":"core_calendar_get_calendar_upcoming_view",isTask ? ["limitnum":"100"]:[:]) as? Object ?? [:]
-                items=result.items("events").filter{!isTask || ["assign","quiz"].contains($0.str("modulename"))}.map{e in
-                    let t=Double(e.str("timestart")) ?? Double(e.str("timesort")) ?? 0
-                    return row(e,e.str("name"),t>0 ? Date(timeIntervalSince1970:t).formatted(date:.abbreviated,time:.shortened):"",isTask ? "checklist":"calendar")}
+            case .tasks:
+                let courses=try await account.call("core_enrol_get_users_courses",["userid":uid]) as? [Object] ?? []
+                var args:[String:String]=[:]
+                for (i,course) in courses.enumerated(){args["courseids[\(i)]"]=course.str("id")}
+                guard !courses.isEmpty else {items=[];return}
+                let result=try await account.call("mod_assign_get_assignments",args) as? Object ?? [:]
+                items=result.items("courses").flatMap{course in course.items("assignments").map{assignment in
+                    var data=assignment
+                    data["instance"]=assignment["id"]
+                    data["id"]=assignment["cmid"] ?? assignment["id"]
+                    data["courseid"]=course["id"]
+                    data["modname"]="assign"
+                    let due=Double(assignment.str("duedate")) ?? 0
+                    return row(data,assignment.str("name"),course.str("fullname")+(due>0 ? " · "+Date(timeIntervalSince1970:due).formatted(date:.abbreviated,time:.shortened):""),"tray.and.arrow.up")
+                }}
+            case .calendar:
+                let result=try await account.call("core_calendar_get_calendar_upcoming_view") as? Object ?? [:]
+                items=result.items("events").map{e in
+                    let t=Double(e.str("timestart")) ?? 0
+                    return row(e,e.str("name"),t>0 ? Date(timeIntervalSince1970:t).formatted(date:.abbreviated,time:.shortened):"","calendar")}
             case .notifications:
                 let result=try await account.call("message_popup_get_popup_notifications",["useridto":uid,"limitnum":"100"]) as? Object ?? [:]
                 items=result.items("notifications").map{row($0,$0.str("subject"),$0.str("smallmessage"),"bell")}
@@ -335,6 +351,13 @@ struct Activity:View {
             }
             info+="\n設問への回答はこのバージョンでは利用できません。"
             return
+        }
+        if ["folder","resource"].contains(module),files.isEmpty,!o.str("courseid").isEmpty {
+            let fn=module=="folder" ? "mod_folder_get_folders_by_courses":"mod_resource_get_resources_by_courses"
+            do {let r=try await account.call(fn,["courseids[0]":o.str("courseid")]) as? Object ?? [:]
+                let entries=r.items(module=="folder" ? "folders":"resources")
+                if let resource=entries.first(where:{$0.str("coursemodule")==o.str("id")}) {files=resource.items("contentfiles");info=readable(resource.str("intro"))}
+            }catch{self.error=error.localizedDescription}
         }
         guard module=="assign" else{return}
         let id=o.str("instance").isEmpty ? (o.str("instanceid").isEmpty ? o.str("instance_id"):o.str("instanceid")):o.str("instance")
