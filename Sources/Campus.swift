@@ -311,6 +311,7 @@ struct Feed:View {
     @State private var error=""
     @State private var loading=true
     @State private var query=""
+    @State private var didLoad=false
     func load() async {
         loading=true;error="";defer{loading=false}
         do{
@@ -370,11 +371,6 @@ struct Feed:View {
     }
     var body:some View {ZStack{CanvasBackground();ScrollView{
         LazyVStack(alignment:.leading,spacing:0){
-            if case .courses=page, !items.isEmpty {
-                VStack(alignment:.leading,spacing:14){HStack{Image(systemName:"books.vertical.fill");Spacer();Text(Date.now,format:.dateTime.month().day().weekday()).font(.subheadline)}
-                    Text(account.person.str("fullname")).font(.title2.bold());Text("履修中の授業　"+String(items.count)+"件").font(.subheadline)
-                }.padding(22).foregroundStyle(.white).background(LinearGradient(colors:[ocean,ink],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:26)).padding(.vertical,12)
-            }
             if loading {ProgressView().frame(maxWidth:.infinity).padding()}
             else if !error.isEmpty {Text(error);Button("もう一度読み込む"){Task{await load()}}}
             else if items.isEmpty {Label("表示する項目はありません",systemImage:"tray").foregroundStyle(.secondary).padding(.vertical)}
@@ -382,7 +378,7 @@ struct Feed:View {
                 NavigationLink{detail(item)} label:{Tile(item:item)}.buttonStyle(.plain);Divider()
             }
         }.padding(.horizontal,22)
-    }.refreshable{await load()}}.navigationTitle(title).searchable(text:$query,prompt:"一覧から探す").task{await load()}
+    }.refreshable{await load()}}.navigationTitle(title).searchable(text:$query,prompt:"一覧から探す").task{if !didLoad{didLoad=true;await load()}}
     }
 }
 struct Activity:View {
