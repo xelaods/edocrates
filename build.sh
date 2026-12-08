@@ -28,7 +28,7 @@ import plistlib
 from pathlib import Path
 from subprocess import check_output
 target=Path('build/Payload/Edocrates.app')
-info=dict(CFBundleIdentifier='jp.xelaods.edocrates', CFBundleName='Edocrates', CFBundleDisplayName='エドクラテス', CFBundleExecutable='Edocrates',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',CFBundleShortVersionString='3.2.0',CFBundleVersion='8',MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UIDeviceFamily=[1],CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes':False},UIRequiredDeviceCapabilities=['arm64'],UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'])
+info=dict(CFBundleIdentifier='jp.xelaods.edocrates', CFBundleName='Edocrates', CFBundleDisplayName='エドクラテス', CFBundleExecutable='Edocrates',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',CFBundleShortVersionString='3.3.0',CFBundleVersion='9',MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UIDeviceFamily=[1],CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes':False},UIRequiredDeviceCapabilities=['arm64'],UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'])
 # Use the university's published compact logo. Resolve its current revision first.
 import re, urllib.request, urllib.parse, html
 from subprocess import run
