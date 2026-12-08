@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 import QuickLook
 import Security
 import UniformTypeIdentifiers
@@ -27,6 +28,72 @@ struct ServiceFailure: LocalizedError {
 final class CampusTransport: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession,task: URLSessionTask,willPerformHTTPRedirection response: HTTPURLResponse,newRequest request: URLRequest,completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
+
+@MainActor final class WebsiteSession: NSObject, WKNavigationDelegate {
+    private let web = WKWebView()
+    private var navigation: CheckedContinuation<Void, Error>?
+    private var ready = false
+    override init() { super.init(); web.navigationDelegate = self }
+    private func load(_ request:URLRequest) async throws {
+        guard navigation == nil else {throw Problem(message:"大学に接続中です。少し待って再読み込みしてください。")}
+        try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
+            navigation=continuation;web.load(request)
+        }
+    }
+    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {self.navigation?.resume();self.navigation=nil}
+    func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error){self.navigation?.resume(throwing:error);self.navigation=nil}
+    func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error){self.navigation?.resume(throwing:error);self.navigation=nil}
+    func login(_ user:String,_ password:String) async throws {
+        ready=false
+        let url=URL(string:"https://"+host+"/login/index.php")!
+        try await load(URLRequest(url:url))
+        let hidden=try await web.callAsyncJavaScript(#"""
+            const f=document.querySelector('form input[type=password]')?.form;
+            if(!f)throw Error('ログインフォームがありません');
+            const result={};
+            for(const e of f.elements)if(e.type==='hidden'&&e.name)result[e.name]=e.value;
+            return result;
+        """#,arguments:[:],in:nil,contentWorld:.page) as? [String:String] ?? [:]
+        var fields=hidden;fields["username"]=user;fields["password"]=password
+        let allowed=CharacterSet(charactersIn:"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        var req=URLRequest(url:url);req.httpMethod="POST";req.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
+        req.httpBody=Data(fields.map{($0.key.addingPercentEncoding(withAllowedCharacters:allowed) ?? "")+"="+($0.value.addingPercentEncoding(withAllowedCharacters:allowed) ?? "")}.joined(separator:"&").utf8)
+        try await load(req)
+        let logged=try await web.callAsyncJavaScript("return !!window.M?.cfg?.sesskey && !document.querySelector('input[type=password]') && !document.body.classList.contains('notloggedin');",arguments:[:],in:nil,contentWorld:.page) as? Bool ?? false
+        guard logged else {throw Problem(message:"大学のWebログインを確認できませんでした。")}
+        ready=true
+    }
+    func call(_ fn:String,_ args:[String:String]) async throws -> Any {
+        guard ready else {throw Problem(message:"大学への接続を更新してください。")}
+        let value=try await web.callAsyncJavaScript(#"""
+            const values={};
+            for(const [key,value] of Object.entries(parameters)){
+                const parts=key.match(/[^\[\]]+/g)||[];
+                let current=values;
+                for(let i=0;i<parts.length;i++){
+                    const part=parts[i];
+                    if(i===parts.length-1)current[part]=value;
+                    else current=current[part]??=(/^\d+$/.test(parts[i+1])?[]:{});
+                }
+            }
+            const response=await fetch('/lib/ajax/service.php?sesskey='+encodeURIComponent(M.cfg.sesskey),{
+                method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify([{index:0,methodname:method,args:values}])
+            });
+            const data=await response.json();
+            if(!Array.isArray(data)||!data[0])throw Error('大学からの応答を確認できません');
+            return data[0];
+        """#,arguments:["method":fn,"parameters":args],in:nil,contentWorld:.page) as? Object ?? [:]
+        if value["error"] as? Bool == true {
+            let e=value.object("exception")
+            throw ServiceFailure(code:e.str("errorcode"),message:e.str("message"))
+        }
+        guard let result=value["data"] else {throw Problem(message:"大学からデータが返りませんでした。")}
+        return result
+    }
+    func clear(){ready=false;web.loadHTMLString("",baseURL:nil)}
+}
+
 @MainActor final class Account: ObservableObject {
     @Published var person:Object = [:]
     @Published var restoring = true
@@ -40,6 +107,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     private var sessionID = UUID()
     init(network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network }
     @Published var functions:Set<String> = []
+    private let website=WebsiteSession()
     private var token = ""
     func restore() async {
         defer { restoring = false }
@@ -59,6 +127,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         guard let value=response?["token"] as? String,!value.isEmpty else {throw Problem(message:"大学からログイン情報が返りませんでした。")}
         renewal?.cancel(); renewal=nil; credential=nil; sessionID=UUID(); token=value
         try await identify()
+        try? await website.login(user,password)
         credential = keepForSession ? (user,password) : nil
         reconnectNeeded=false
         saveToken(value)
@@ -67,7 +136,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         var record=key; record[kSecValueData as String]=Data(value.utf8); record[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         SecItemDelete(key as CFDictionary); SecItemAdd(record as CFDictionary,nil)
     }
-    func logout(){renewal?.cancel(); renewal=nil; credential=nil; reconnectNeeded=false; sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
+    func logout(){website.clear();renewal?.cancel(); renewal=nil; credential=nil; reconnectNeeded=false; sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
     func post(_ path:String,_ values:[String:String]) async throws -> Any {
         guard let url=URL(string:"https://"+host+"/"+path) else {throw URLError(.badURL)}
         var request=URLRequest(url:url); request.httpMethod="POST"; request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
@@ -83,7 +152,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     }
     func call(_ fn:String,_ args:[String:String]=[:]) async throws -> Any {
         guard !token.isEmpty else {throw Problem(message:"再ログインしてください。")}
-        if !functions.isEmpty && !functions.contains(fn) { throw Problem(message:"大学側のアプリAPIでこの機能が公開されていません（"+fn+"）。") }
+        if !functions.isEmpty && !functions.contains(fn) { return try await website.call(fn,args) }
         let session = sessionID
         let parameters = args.merging(["wsfunction":fn,"wstoken":token,"moodlewsrestformat":"json"]){_,v in v}
         let endpoint = "webservice/rest/server.php"
@@ -91,7 +160,8 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
             let value = try await post(endpoint, parameters)
             guard sessionID == session else { throw CancellationError() }
             return value
-        } catch let failure as ServiceFailure where failure.code == "invalidtoken" {
+        } catch let failure as ServiceFailure where ["invalidtoken","accessexception","servicenotavailable"].contains(failure.code) {
+            if signedIn,let value=try? await website.call(fn,args){return value}
             guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
             if fn != "core_webservice_get_site_info" {
                 do {
