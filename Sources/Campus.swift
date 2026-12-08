@@ -105,7 +105,8 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     private var credential: (user:String,password:String)?
     private var renewal: Task<String,Error>?
     private var sessionID = UUID()
-    init(network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network }
+    private let enableWebSession:Bool
+    init(enableWebSession:Bool = true, network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network; self.enableWebSession=enableWebSession }
     @Published var functions:Set<String> = []
     private let website=WebsiteSession()
     private var token = ""
@@ -127,7 +128,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         guard let value=response?["token"] as? String,!value.isEmpty else {throw Problem(message:"大学からログイン情報が返りませんでした。")}
         renewal?.cancel(); renewal=nil; credential=nil; sessionID=UUID(); token=value
         try await identify()
-        try? await website.login(user,password)
+        if enableWebSession {try? await website.login(user,password)}
         credential = keepForSession ? (user,password) : nil
         reconnectNeeded=false
         saveToken(value)
