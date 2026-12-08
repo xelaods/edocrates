@@ -304,10 +304,19 @@ struct Tile:View {
     }.padding(.vertical,10).contentShape(Rectangle())}
 }
 enum Page {case courses, course(String), tasks, calendar, notifications, grades, conversations, thread(String), search(String)}
+struct CourseSection:Identifiable {
+    let id:String
+    let name:String
+    let summary:String
+    let entries:[Item]
+}
 struct Feed:View {
     let page:Page;let title:String
     @EnvironmentObject var account:Account
     @State private var items:[Item]=[]
+    @State private var sections:[CourseSection]=[]
+    @State private var draftMessage=""
+    @State private var sending=false
     @State private var error=""
     @State private var loading=true
     @State private var query=""
@@ -322,7 +331,11 @@ struct Feed:View {
                 items=result.map{row($0,$0.str("fullname"),$0.str("shortname"),"books.vertical")}
             case .course(let id):
                 let result=try await account.call("core_course_get_contents",["courseid":id]) as? [Object] ?? []
-                items=result.flatMap{section in section.items("modules").map{row($0.merging(["courseid":id]){old,_ in old},$0.str("name"),section.str("name"),$0.str("modname")=="assign" ? "tray.and.arrow.up":"doc.text")}}
+                sections=result.enumerated().map{ index, section in
+                    let entries=section.items("modules").map{row($0.merging(["courseid":id]){old,_ in old},$0.str("name"),"", $0.str("modname")=="assign" ? "tray.and.arrow.up":"doc.text")}
+                    return CourseSection(id:section.str("id").isEmpty ? String(index):section.str("id"),name:readable(section.str("name").isEmpty ? "第"+section.str("section")+"回":section.str("name")),summary:readable(section.str("summary")),entries:entries)
+                }
+                items=sections.flatMap(\.entries)
             case .tasks:
                 let courses=try await account.call("core_enrol_get_users_courses",["userid":uid]) as? [Object] ?? []
                 var args:[String:String]=[:]
@@ -354,13 +367,27 @@ struct Feed:View {
                 let r=try await account.call("core_message_get_conversations",["userid":uid,"limitnum":"100"]) as? Object ?? [:]
                 items=r.items("conversations").map{c in row(c,c.str("name").isEmpty ? (c.items("members").first?.str("fullname") ?? "会話"):c.str("name"),c.items("messages").first?.str("text") ?? "","bubble.left")}
             case .thread(let id):
-                let r=try await account.call("core_message_get_conversation_messages",["currentuserid":uid,"convid":id,"limitnum":"100"]) as? Object ?? [:]
-                items=r.items("messages").map{row($0,$0.str("text"),"","text.bubble")}
+                let r=try await account.call("core_message_get_conversation_messages",["userid":uid,"convid":id,"limitnum":"100","newestfirst":"0"]) as? Object ?? [:]
+                items=r.items("messages").map{message in row(message,message.str("text"),message.str("useridfrom")==uid ? "自分":title,"text.bubble")}
             case .search(let text):
                 let r=try await account.call("core_course_search_courses",["criterianame":"search","criteriavalue":text,"perpage":"100"]) as? Object ?? [:]
                 items=r.items("courses").map{row($0,$0.str("fullname"),$0.str("categoryname"),"book.closed")}
             }
         }catch{self.error=error.localizedDescription}
+    }
+    func send(_ id:String){
+        guard !sending else{return}
+        let content=draftMessage
+        sending=true
+        Task{
+            defer{sending=false}
+            do{
+                let response=try await account.call("core_message_send_messages_to_conversation",["conversationid":id,"messages[0][text]":content,"messages[0][textformat]":"0"])
+                if let messages=response as? [Object], let failed=messages.first(where:{!$0.str("errormessage").isEmpty}){throw Problem(message:failed.str("errormessage"))}
+                if draftMessage==content{draftMessage=""}
+                await load()
+            }catch{self.error=error.localizedDescription}
+        }
     }
     @ViewBuilder func detail(_ item:Item)->some View{
         switch page {
@@ -374,11 +401,34 @@ struct Feed:View {
             if loading {ProgressView().frame(maxWidth:.infinity).padding()}
             else if !error.isEmpty {Text(error);Button("もう一度読み込む"){Task{await load()}}}
             else if items.isEmpty {Label("表示する項目はありません",systemImage:"tray").foregroundStyle(.secondary).padding(.vertical)}
-            ForEach(items.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)}){item in
-                NavigationLink{detail(item)} label:{Tile(item:item)}.buttonStyle(.plain);Divider()
+            if case .course=page {
+                ForEach(sections.filter{section in query.isEmpty || section.name.localizedCaseInsensitiveContains(query) || section.entries.contains{$0.title.localizedCaseInsensitiveContains(query)}}){section in
+                    VStack(alignment:.leading,spacing:6){
+                        Text(section.name).font(.title3.bold()).padding(.top,22)
+                        if !section.summary.isEmpty{Text(section.summary).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)}
+                        ForEach(section.entries.filter{query.isEmpty || section.name.localizedCaseInsensitiveContains(query) || $0.title.localizedCaseInsensitiveContains(query)}){item in
+                            NavigationLink{detail(item)}label:{Tile(item:item)}.buttonStyle(.plain)
+                            Divider()
+                        }
+                        if section.entries.isEmpty{Text("教材はありません").font(.caption).foregroundStyle(.secondary)}
+                    }
+                }
+            } else if case .thread=page {
+                ForEach(items){item in VStack(alignment:.leading,spacing:4){Text(item.subtitle).font(.caption).foregroundStyle(.secondary);Text(item.title).textSelection(.enabled)}.frame(maxWidth:.infinity,alignment:item.subtitle=="自分" ? .trailing:.leading).padding(.vertical,10)}
+            } else {
+                ForEach(items.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)}){item in
+                    NavigationLink{detail(item)} label:{Tile(item:item)}.buttonStyle(.plain);Divider()
+                }
             }
         }.padding(.horizontal,22)
-    }.refreshable{await load()}}.navigationTitle(title).searchable(text:$query,prompt:"一覧から探す").task{if !didLoad{didLoad=true;await load()}}
+    }.refreshable{await load()}}.safeAreaInset(edge:.bottom){
+        if case .thread(let id)=page {
+            HStack{
+                TextField("メッセージ",text:$draftMessage,axis:.vertical).lineLimit(1...5)
+                Button {send(id)}label:{if sending{ProgressView()}else{Image(systemName:"arrow.up.circle.fill").font(.title2)}}.disabled(sending || draftMessage.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty).accessibilityLabel("送信")
+            }.padding(14).background(.regularMaterial)
+        }
+    }.navigationTitle(title).searchable(text:$query,prompt:"一覧から探す").task{if !didLoad{didLoad=true;await load()}}
     }
 }
 struct Activity:View {
@@ -554,6 +604,7 @@ struct Activity:View {
 }
 struct Profile:View {
     @EnvironmentObject var account:Account
+    @AppStorage("appearance") private var appearance="system"
     @State private var user:Object=[:]
     @State private var error=""
     @State private var search=""
@@ -565,6 +616,9 @@ struct Profile:View {
             Text(account.person.str("username")).foregroundStyle(.secondary)
             ForEach(["email","department","institution"],id:\.self){k in if !user.str(k).isEmpty{Text(user.str(k)).font(.callout)}}
         }.padding(22).frame(maxWidth:.infinity,alignment:.leading).lens()
+        Picker("表示モード",selection:$appearance){
+            Text("端末に合わせる").tag("system");Text("ライト").tag("light");Text("ダーク").tag("dark")
+        }.pickerStyle(.menu)
         TextField("大学の授業を検索",text:$search).textFieldStyle(.roundedBorder)
         if !search.isEmpty{NavigationLink("「"+search+"」を検索"){Feed(page:.search(search),title:"授業を探す")}}
         menu("成績","chart.bar",.grades);menu("通知","bell",.notifications);menu("メッセージ","bubble.left.and.bubble.right",.conversations)
@@ -576,6 +630,7 @@ struct Profile:View {
     func menu(_ title:String,_ icon:String,_ page:Page)->some View{NavigationLink{Feed(page:page,title:title)} label:{Tile(item:row([:],title,"",icon))}.buttonStyle(.plain)}
 }
 @main struct EdocratesApp:App {
+    @AppStorage("appearance") private var appearance="system"
     @StateObject private var account=Account()
     var body:some Scene {WindowGroup{Group{
         if account.restoring{ProgressView().task{await account.restore()}}
@@ -587,5 +642,5 @@ struct Profile:View {
         }}else{Login()}
     }.safeAreaInset(edge:.top){if account.signedIn && account.reconnectNeeded {
         Button("大学に再接続"){account.logout()}.buttonStyle(.borderedProminent).padding(4)
-    }}.environmentObject(account).tint(orange)}}
+    }}.environmentObject(account).tint(orange).preferredColorScheme(appearance=="dark" ? .dark:appearance=="light" ? .light:nil)}}
 }
