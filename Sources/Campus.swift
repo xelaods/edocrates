@@ -486,7 +486,7 @@ struct Activity:View {
                 response=try await account.call("mod_assign_submit_for_grading",["assignmentid":assignID,"acceptsubmissionstatement":accepted ? "1":"0"])
             } else {
                 var args=["assignmentid":assignID]
-                if fileEnabled && !selected.isEmpty {
+                if fileEnabled && (!selected.isEmpty || !existing.isEmpty) {
                     if maxFiles>0 && selected.count+existing.count>maxFiles {throw Problem(message:"提出できるファイルは合計"+String(maxFiles)+"個までです。")}
                     var draft:String?
                     // Retain every previously saved file when adding new files.
