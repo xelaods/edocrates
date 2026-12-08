@@ -221,7 +221,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
             throw Problem(message:"大学がこの項目の認証を受け付けませんでした。時間をおいて再読み込みしてください。")
         }
     }
-    func upload(_ source:URL) async throws -> String {
+    func upload(_ source:URL, itemID:String? = nil) async throws -> String {
         let access=source.startAccessingSecurityScopedResource()
         defer{if access{source.stopAccessingSecurityScopedResource()}}
         guard let endpoint=URL(string:"https://"+host+"/webservice/upload.php") else{throw URLError(.badURL)}
@@ -229,6 +229,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         var body=Data()
         func append(_ value:String){body.append(contentsOf:value.utf8)}
         append("--\(boundary)\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n\(token)\r\n")
+        if let itemID {append("--\(boundary)\r\nContent-Disposition: form-data; name=\"itemid\"\r\n\r\n\(itemID)\r\n")}
         let name=source.lastPathComponent.components(separatedBy:CharacterSet(charactersIn:"\"\r\n")).joined(separator:"_")
         append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file_1\"; filename=\"\(name)\"\r\nContent-Type: application/octet-stream\r\n\r\n")
         body.append(try Data(contentsOf:source));append("\r\n--\(boundary)--\r\n")
@@ -387,17 +388,29 @@ struct Feed:View {
 struct Activity:View {
     let item:Item
     @EnvironmentObject var account:Account
-    @State private var canAttach=false
     @State private var pick=false
     @State private var confirming=false
-    @State private var canFinalize=false
-    @State private var selected:URL?
+    @State private var finalize=false
+    @State private var accepted=false
+    @State private var selected:[URL]=[]
+    @State private var existing:[Object]=[]
     @State private var assignID=""
     @State private var info=""
+    @State private var status=""
+    @State private var statement=""
+    @State private var text=""
+    @State private var textEnabled=false
+    @State private var fileEnabled=false
+    @State private var canEdit=false
+    @State private var canFinalize=false
     @State private var error=""
     @State private var files:[Object]=[]
     @State private var preview:URL?
     @State private var loading=false
+    @State private var maxFiles=0
+    @State private var maxBytes=0
+    @State private var acceptedTypes=""
+    @State private var notice=""
     var module:String{item.data.str("modname").isEmpty ? item.data.str("modulename"):item.data.str("modname")}
     func load() async{
         let o=item.data
@@ -432,45 +445,116 @@ struct Activity:View {
         }
         guard module=="assign" else{return}
         let id=o.str("instance").isEmpty ? (o.str("instanceid").isEmpty ? o.str("instance_id"):o.str("instanceid")):o.str("instance")
-        guard !id.isEmpty else{return}
+        guard !id.isEmpty else{error="課題の識別情報を取得できませんでした。授業から開き直してください。";return}
         assignID=id
-        do{let result=try await account.call("mod_assign_get_submission_status",["assignid":id]) as? Object ?? [:]
-            let sub=result.object("lastattempt").object("submission")
-            let state=["new":"未提出","submitted":"提出済み","draft":"下書き","reopened":"再提出受付中"][sub.str("status")] ?? sub.str("status")
-            if !state.isEmpty {info+="\n\n提出状況　"+state}
+        do{
+            let result=try await account.call("mod_assign_get_submission_status",["assignid":id]) as? Object ?? [:]
             let last=result.object("lastattempt")
-            let plugins=sub.items("plugins")
-            var fileEnabled=plugins.contains{$0.str("type")=="file"}
-            let courseID=o.str("courseid").isEmpty ? o.object("course").str("id") : o.str("courseid")
-            if !courseID.isEmpty,let metadata=try? await account.call("mod_assign_get_assignments",["courseids[0]":courseID]) as? Object,
-               let assignment=metadata.items("courses").flatMap({$0.items("assignments")}).first(where:{$0.str("id")==id}) {
-                let intro=readable(assignment.str("intro"))
-                if !intro.isEmpty && !info.contains(intro) {info=intro+"\n\n"+info}
-                files+=assignment.items("introattachments")
-                fileEnabled=fileEnabled || assignment.items("configs").contains{$0.str("subtype")=="assignsubmission" && $0.str("plugin")=="file" && $0.str("name")=="enabled" && $0.str("value")=="1"}
+            let sub=last.object("submission")
+            let raw=sub.str("status")
+            status=["new":"未提出","submitted":"提出済み","draft":"下書き","reopened":"再提出受付中"][raw] ?? raw
+            canEdit=(last["canedit"] as? Bool)==true || last.str("canedit")=="1"
+            canFinalize=((last["cansubmit"] as? Bool)==true || last.str("cansubmit")=="1") && raw=="draft"
+            existing=sub.items("plugins").flatMap{$0.items("fileareas")}.flatMap{$0.items("files")}
+            for plugin in sub.items("plugins") where plugin.str("type")=="onlinetext" {
+                text=readable(plugin.items("editorfields").first?.str("text") ?? "")
+                textEnabled=true
             }
-            for plugin in plugins{for area in plugin.items("fileareas"){files+=area.items("files")}}
-            canAttach = (last["canedit"] as? Bool == true) && fileEnabled && plugins.flatMap{$0.items("fileareas")}.flatMap{$0.items("files")}.isEmpty
-            canFinalize = last["cansubmit"] as? Bool == true && sub.str("status")=="draft"
+            fileEnabled=sub.items("plugins").contains{$0.str("type")=="file"}
+            statement=readable(result.object("assignmentdata").str("submissionstatement"))
+            let courseID=o.str("courseid").isEmpty ? o.object("course").str("id"):o.str("courseid")
+            if !courseID.isEmpty {
+                let metadata=try await account.call("mod_assign_get_assignments",["courseids[0]":courseID]) as? Object ?? [:]
+                if let assignment=metadata.items("courses").flatMap({$0.items("assignments")}).first(where:{$0.str("id")==id}) {
+                    info=readable(assignment.str("intro"));files+=assignment.items("introattachments")
+                    for c in assignment.items("configs") where c.str("subtype")=="assignsubmission" {
+                        if c.str("plugin")=="file" {
+                            if c.str("name")=="enabled" {fileEnabled=c.str("value")=="1"}
+                            if c.str("name")=="maxfilesubmissions" {maxFiles=Int(c.str("value")) ?? 0}
+                            if c.str("name")=="maxsubmissionsizebytes" {maxBytes=Int(c.str("value")) ?? 0}
+                            if c.str("name")=="filetypeslist" {acceptedTypes=c.str("value")}
+                        }
+                        if c.str("plugin")=="onlinetext" && c.str("name")=="enabled" {textEnabled=c.str("value")=="1"}
+                    }
+                }
+            }
         }catch{self.error=error.localizedDescription}
     }
-    var body:some View {ScrollView{VStack(alignment:.leading,spacing:18){
-        Text(item.title).font(.title2.bold());if !info.isEmpty{Text(info).textSelection(.enabled)}
-        ForEach(files.indices,id:\.self){i in Button{loading=true;Task{defer{loading=false};do{preview=try await account.file(files[i])}catch{self.error=error.localizedDescription}}} label:{Label(files[i].str("filename"),systemImage:"doc")}.disabled(loading)}
-        if canAttach {Button{pick=true}label:{Label(selected?.lastPathComponent ?? "提出ファイルを選ぶ",systemImage:"paperclip")};if selected != nil{Button("このファイルを保存"){confirming=true}}}
-        if canFinalize && selected == nil {Button("提出内容を確定"){confirming=true}}
-        if loading{ProgressView()};if !error.isEmpty{Text(error).font(.callout)}
-    }.frame(maxWidth:.infinity,alignment:.leading).padding(22)}.navigationTitle("詳細").navigationBarTitleDisplayMode(.inline).quickLookPreview($preview)
-        .fileImporter(isPresented:$pick,allowedContentTypes:[.data]){result in do{selected=try result.get()}catch{self.error=error.localizedDescription}}
-        .confirmationDialog(selected == nil ? "提出内容を確定しますか？" : "選んだファイルを大学に送信しますか？",isPresented:$confirming){
-            Button(selected == nil ? "提出を確定" : "ファイルを保存"){Task{loading=true;error="";defer{loading=false};do{
-                let response:Any
-                if let source=selected {let draft=try await account.upload(source);response=try await account.call("mod_assign_save_submission",["assignmentid":assignID,"plugindata[files_filemanager]":draft])}
-                else{response=try await account.call("mod_assign_submit_for_grading",["assignmentid":assignID,"acceptsubmissionstatement":"0"])}
-                if let warnings=response as? [Object],let first=warnings.first{throw Problem(message:first.str("message"))}
-                selected=nil;canAttach=false;canFinalize=false;await load()
-            }catch{self.error=error.localizedDescription}}}
-        }.disabled(loading).task{await load()}}
+    func save() async {
+        guard !loading else{return}
+        loading=true;error="";notice=""
+        defer{loading=false}
+        do {
+            var response:Any
+            if finalize {
+                response=try await account.call("mod_assign_submit_for_grading",["assignmentid":assignID,"acceptsubmissionstatement":accepted ? "1":"0"])
+            } else {
+                var args=["assignmentid":assignID]
+                if fileEnabled && !selected.isEmpty {
+                    if maxFiles>0 && selected.count+existing.count>maxFiles {throw Problem(message:"提出できるファイルは合計"+String(maxFiles)+"個までです。")}
+                    var draft:String?
+                    // Retain every previously saved file when adding new files.
+                    for file in existing {let local=try await account.file(file);draft=try await account.upload(local,itemID:draft)}
+                    for url in selected {
+                        let access=url.startAccessingSecurityScopedResource()
+                        defer{if access{url.stopAccessingSecurityScopedResource()}}
+                        let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+                        if maxBytes>0 && size>maxBytes {throw Problem(message:url.lastPathComponent+" が提出可能なサイズを超えています。")}
+                        draft=try await account.upload(url,itemID:draft)
+                    }
+                    if let draft {args["plugindata[files_filemanager]"]=draft}
+                }
+                if textEnabled {
+                    args["plugindata[onlinetext_editor][text]"]=text
+                    args["plugindata[onlinetext_editor][format]"]="0"
+                    args["plugindata[onlinetext_editor][itemid]"]="0"
+                }
+                guard selected.count>0 || textEnabled else {throw Problem(message:"提出する内容を選んでください。")}
+                response=try await account.call("mod_assign_save_submission",args)
+            }
+            let warnings=(response as? [Object]) ?? (response as? Object)?.items("warnings") ?? []
+            if let warning=warnings.first {throw Problem(message:warning.str("message"))}
+            selected=[];accepted=false
+            await load()
+            if error.isEmpty {notice=finalize ? "提出を確定しました。":"保存しました。提出状況を確認してください。"}
+        }catch{self.error=error.localizedDescription}
+    }
+    func fileButton(_ file:Object)->some View {
+        Button {Task{loading=true;defer{loading=false};do{preview=try await account.file(file)}catch{self.error=error.localizedDescription}}}
+        label:{Label(file.str("filename"),systemImage:"doc").frame(minHeight:36)}
+    }
+    var body:some View {
+        Form {
+            Section {Text(item.title).font(.headline);if !status.isEmpty{LabeledContent("提出状況",value:status)}}
+            if !info.isEmpty{Section("説明"){Text(info).textSelection(.enabled)}}
+            if !files.isEmpty{Section("教材・添付資料"){ForEach(files.indices,id:\.self){i in fileButton(files[i])}}}
+            if !existing.isEmpty{Section("保存済みの提出ファイル"){ForEach(existing.indices,id:\.self){i in fileButton(existing[i])}}}
+            if canEdit {
+                if fileEnabled {Section("ファイルを提出"){
+                    Button {pick=true}label:{Label("ファイルを追加",systemImage:"paperclip")}
+                    ForEach(selected.indices,id:\.self){i in HStack{Text(selected[i].lastPathComponent);Spacer();Button(role:.destructive){selected.remove(at:i)}label:{Image(systemName:"minus.circle")}}}
+                    if maxFiles>0{Text("最大"+String(maxFiles)+"ファイル").font(.caption).foregroundStyle(.secondary)}
+                    if !acceptedTypes.isEmpty{Text("受付形式　"+acceptedTypes).font(.caption).foregroundStyle(.secondary)}
+                }}
+                if textEnabled{Section("オンラインテキスト"){TextEditor(text:$text).frame(minHeight:160)}}
+                if fileEnabled || textEnabled {Section{Button("変更を保存"){finalize=false;confirming=true}.disabled(selected.isEmpty && !textEnabled)}}
+            }
+            if canFinalize {Section("提出を確定"){
+                if !statement.isEmpty {Text(statement);Toggle("上記の内容に同意します",isOn:$accepted)}
+                Button("提出を確定"){finalize=true;confirming=true}.disabled(!statement.isEmpty && !accepted)
+            }}
+            if loading{ProgressView("処理中…")}
+            if !notice.isEmpty{Section{Label(notice,systemImage:"checkmark.circle")}}
+            if !error.isEmpty{Section{Text(error);Button("再読み込み"){Task{error="";await load()}}}}
+        }.navigationTitle("課題・教材").navigationBarTitleDisplayMode(.inline)
+        .quickLookPreview($preview)
+        .fileImporter(isPresented:$pick,allowedContentTypes:[.item],allowsMultipleSelection:true){result in
+            do{selected+=try result.get()}catch{self.error=error.localizedDescription}
+        }
+        .confirmationDialog(finalize ? "提出を確定しますか？":"大学に変更を保存しますか？",isPresented:$confirming){
+            Button(finalize ? "提出を確定":"保存"){Task{await save()}}
+        }.disabled(loading).task{await load()}
+    }
 }
 struct Profile:View {
     @EnvironmentObject var account:Account
