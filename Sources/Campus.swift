@@ -367,8 +367,8 @@ struct Feed:View {
                 let r=try await account.call("core_message_get_conversations",["userid":uid,"limitnum":"100"]) as? Object ?? [:]
                 items=r.items("conversations").map{c in row(c,c.str("name").isEmpty ? (c.items("members").first?.str("fullname") ?? "会話"):c.str("name"),c.items("messages").first?.str("text") ?? "","bubble.left")}
             case .thread(let id):
-                let r=try await account.call("core_message_get_conversation_messages",["userid":uid,"convid":id,"limitnum":"100","newestfirst":"0"]) as? Object ?? [:]
-                items=r.items("messages").map{message in row(message,message.str("text"),message.str("useridfrom")==uid ? "自分":title,"text.bubble")}
+                let r=try await account.call("core_message_get_conversation_messages",["currentuserid":uid,"convid":id,"limitnum":"100","newest":"1"]) as? Object ?? [:]
+                items=r.items("messages").reversed().map{message in row(message,message.str("text"),message.str("useridfrom")==uid ? "自分":title,"text.bubble")}
             case .search(let text):
                 let r=try await account.call("core_course_search_courses",["criterianame":"search","criteriavalue":text,"perpage":"100"]) as? Object ?? [:]
                 items=r.items("courses").map{row($0,$0.str("fullname"),$0.str("categoryname"),"book.closed")}
