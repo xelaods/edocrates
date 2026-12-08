@@ -21,7 +21,7 @@ final class Stub: URLProtocol {
         let invalid = #"{"exception":"webservice_access_exception","errorcode":"invalidtoken","message":"Invalid token"}"#
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Stub.self]
-        let account = Account(network:URLSession(configuration:config))
+        let account = Account(enableWebSession:false,network:URLSession(configuration:config))
         Stub.responses = [#"{"token":"fixture"}"#, valid, invalid, valid, "[]"]
         try await account.login("fixture","fixture")
         _ = try await account.call("core_calendar_get_action_events_by_timesort")
