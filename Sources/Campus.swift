@@ -108,7 +108,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
     private let enableWebSession:Bool
     init(enableWebSession:Bool = true, network: URLSession = URLSession(configuration:.ephemeral,delegate:CampusTransport(),delegateQueue:nil)) { self.network = network; self.enableWebSession=enableWebSession }
     @Published var functions:Set<String> = []
-    private let website=WebsiteSession()
+    private lazy var website=WebsiteSession()
     private var token = ""
     func restore() async {
         defer { restoring = false }
@@ -137,7 +137,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
         var record=key; record[kSecValueData as String]=Data(value.utf8); record[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         SecItemDelete(key as CFDictionary); SecItemAdd(record as CFDictionary,nil)
     }
-    func logout(){website.clear();renewal?.cancel(); renewal=nil; credential=nil; reconnectNeeded=false; sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
+    func logout(){if enableWebSession {website.clear()};renewal?.cancel(); renewal=nil; credential=nil; reconnectNeeded=false; sessionID=UUID(); SecItemDelete(key as CFDictionary); token=""; person=[:]; signedIn=false; problem=""}
     func post(_ path:String,_ values:[String:String]) async throws -> Any {
         guard let url=URL(string:"https://"+host+"/"+path) else {throw URLError(.badURL)}
         var request=URLRequest(url:url); request.httpMethod="POST"; request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
@@ -162,7 +162,7 @@ final class CampusTransport: NSObject, URLSessionTaskDelegate {
             guard sessionID == session else { throw CancellationError() }
             return value
         } catch let failure as ServiceFailure where ["invalidtoken","accessexception","servicenotavailable"].contains(failure.code) {
-            if signedIn,let value=try? await website.call(fn,args){return value}
+            if enableWebSession, signedIn,let value=try? await website.call(fn,args){return value}
             guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
             if fn != "core_webservice_get_site_info" {
                 do {
